@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from functools import cached_property
 from itertools import pairwise
 
 from kipy.proto.board.board_types_pb2 import PadStackShape
@@ -19,6 +20,7 @@ from cuprum.routing import point_in_polygon
 Point = tuple[float, float]
 
 _CHUNK = 16  # edges; consecutive edges of an outline lie close together
+_SQUARE = 2_000_000  # the side of the squares of a Grid
 _ARC_STEPS = 16
 
 
@@ -28,6 +30,18 @@ class Shape:
     """One point, the two ends of a segment, or the corners of a polygon."""
     radius: float = 0.0
     holes: tuple[tuple[Point, ...], ...] = ()
+
+    @cached_property
+    def box(self) -> tuple[float, float, float, float]:
+        """The box around the shape, radius included: left, top, right, bottom."""
+        xs = [x for ring in (self.points, *self.holes) for x, _ in ring]
+        ys = [y for ring in (self.points, *self.holes) for _, y in ring]
+        return (
+            min(xs) - self.radius,
+            min(ys) - self.radius,
+            max(xs) + self.radius,
+            max(ys) + self.radius,
+        )
 
     def contains(self, point: Point) -> bool:
         """Whether the point lies inside the polygon, before it is grown by the radius."""
@@ -76,6 +90,39 @@ def gap(a: Shape, b: Shape) -> tuple[float, Point, Point]:
         (p[0] + ux * a.radius, p[1] + uy * a.radius),
         (q[0] - ux * b.radius, q[1] - uy * b.radius),
     )
+
+
+class Grid:
+    """Things sorted into the squares of a grid that their shapes touch, to find the ones near
+    a place without looking at every one of them."""
+
+    def __init__(self):
+        self._squares: dict[tuple[int, int], list] = {}
+        self._things: list = []
+
+    @staticmethod
+    def _over(box, reach: float = 0.0) -> list[tuple[int, int]]:
+        left, top, right, bottom = box
+        columns = range(int((left - reach) // _SQUARE), int((right + reach) // _SQUARE) + 1)
+        rows = range(int((top - reach) // _SQUARE), int((bottom + reach) // _SQUARE) + 1)
+        return [(column, row) for column in columns for row in rows]
+
+    def add(self, thing, shapes) -> None:
+        entry = (len(self._things), thing)
+        self._things.append(thing)
+        for square in {square for shape in shapes for square in self._over(shape.box)}:
+            self._squares.setdefault(square, []).append(entry)
+
+    def near(self, box, reach: float = 0.0) -> list:
+        """The things that may come within ``reach`` of this box, in the order they were added:
+        those with a shape in a square that the box, grown by the reach, touches. All of them
+        when the reach is infinite."""
+        if reach == math.inf:
+            return list(self._things)
+        found = dict(
+            entry for square in self._over(box, reach) for entry in self._squares.get(square, ())
+        )
+        return [found[order] for order in sorted(found)]
 
 
 def _chunks(edges):

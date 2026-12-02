@@ -76,7 +76,9 @@ cuprum pcb render
 
 Placement and routing are done by the agent with these commands; there is no autorouter.
 `pcb track` goes through the positions it is given and only shapes the way between them:
-segments at 0, 45 or 90 degrees, with square corners cut. `pcb at` and `pcb gap` answer what
+segments at 0, 45 or 90 degrees, with square corners cut. With `--from FILE` it takes one
+connection per line and makes them all in one go, and `--dry-run` shows what it would make and
+how close that comes to other nets. `pcb at` and `pcb gap` answer what
 copper lies at a position and how far two objects are apart, `pcb rule` and `pcb keepout` hold
 the requirements that net classes cannot express. `pcb rules` takes the limits of the board
 house's process, which DRC then enforces, and `pcb stackup` the build of the board.
