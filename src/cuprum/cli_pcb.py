@@ -750,18 +750,56 @@ def _zone_row(data: dict) -> str:
     return "  ".join(parts)
 
 
-def _keepout_data(zone) -> dict:
+def _keepout_data(zone, outline=None, footprint: str | None = None) -> dict:
+    """A keepout area. One that is part of a footprint comes with the footprint's reference
+    and its ``outline`` on the board, as `_keepouts` gives them, and without an ID: it can
+    only be changed with the footprint."""
     settings = zone.rule_area_settings
     banned = [kind for kind in _KEEPOUT_KINDS if getattr(settings, f"keepout_{kind}")]
-    return {"id": zone.id.value, **_area_data(zone), "keeps_out": banned}
+    data = {"id": zone.id.value, **_area_data(zone), "keeps_out": banned}
+    if footprint is not None:
+        data["id"] = None
+        data["corners"] = [{"x": mm(x), "y": mm(y)} for x, y in outline]
+        data["footprint"] = footprint
+    return data
 
 
 def _keepout_row(data: dict) -> str:
     name = f"  {data['name']}" if data["name"] else ""
+    owner = "  part of the footprint" if data["id"] is None else ""
     return (
-        f"{data['id'][:8]}  keepout  {','.join(data['layers'])}  {len(data['corners'])} corners  "
-        f"no {','.join(data['keeps_out']) or 'restriction'}{name}"
+        f"{(data['id'] or data['footprint'])[:8]}  keepout  {','.join(data['layers'])}  "
+        f"{len(data['corners'])} corners  no {','.join(data['keeps_out']) or 'restriction'}"
+        f"{name}{owner}"
     )
+
+
+def _keepouts(areas, footprints) -> list[tuple]:
+    """The keepout areas among the board's zones and those inside footprints: each with its
+    outline on the board in nanometres and the reference of the footprint it is part of, or
+    None.
+
+    KiCad lists the areas of a footprint with the footprint only, and gives their outlines the
+    way the footprint keeps them: relative to its origin, before it is turned.
+    """
+    found = []
+    for zone in areas:
+        if zone.is_rule_area():
+            outline = [_xy(node.point) for node in zone.outline.outline.nodes if node.has_point]
+            found.append((zone, outline, None))
+    for footprint in footprints:
+        angle = math.radians(footprint.orientation.degrees)
+        cos, sin = math.cos(angle), math.sin(angle)
+        origin = footprint.position
+        for item in footprint.definition.items:
+            if isinstance(item, Zone) and item.is_rule_area():
+                own = [_xy(node.point) for node in item.outline.outline.nodes if node.has_point]
+                outline = [
+                    (round(origin.x + x * cos + y * sin), round(origin.y - x * sin + y * cos))
+                    for x, y in own
+                ]
+                found.append((item, outline, _reference(footprint)))
+    return found
 
 
 def _find_zone(board, target: str, *, keepout: bool):
@@ -992,7 +1030,7 @@ def _cmd_show(args):
             "outline": [_shape_data(s) for s in _edge_shapes(board)],
             **copper,
             "zones": zones,
-            "keepouts": [_keepout_data(z) for z in areas if z.is_rule_area()],
+            "keepouts": [_keepout_data(*found) for found in _keepouts(areas, footprints)],
             "texts": [_text_data(t) for t in board.get_text()],
         }
         emit(args, data, _board_contents)
@@ -1423,6 +1461,7 @@ def _cmd_at(args):
         probe, reach = Shape((place,)), _nm(args.radius)
         pieces = _pieces(board, footprints)
         areas = board.get_zones()
+        keepouts = _keepouts(areas, footprints)
         layers = []
         for layer in _copper_layers(board):
             near = []
@@ -1439,15 +1478,19 @@ def _cmd_at(args):
                     {**_piece_data(piece), "distance": mm(distance)} for distance, piece in near
                 ],
                 "unfilled_zones": [],
-                "keepouts": [],
+                "keepouts": [
+                    _keepout_data(zone, outline, owner)
+                    for zone, outline, owner in keepouts
+                    if layer in zone.layers and point_in_polygon(place, outline)
+                ],
             }
             for zone in areas:
                 outline = [_xy(n.point) for n in zone.outline.outline.nodes if n.has_point]
-                if layer not in zone.layers or not point_in_polygon(place, outline):
+                if zone.is_rule_area() or layer not in zone.layers:
                     continue
-                if zone.is_rule_area():
-                    found["keepouts"].append(_keepout_data(zone))
-                elif all(piece.key != zone.id.value for _distance, piece in near):
+                if point_in_polygon(place, outline) and all(
+                    piece.key != zone.id.value for _distance, piece in near
+                ):
                     net = zone.net.name if zone.net is not None else ""
                     found["unfilled_zones"].append({"id": zone.id.value, "net": net or None})
             if found["copper"] or found["unfilled_zones"] or found["keepouts"]:
