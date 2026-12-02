@@ -30,6 +30,7 @@ from kipy.proto.board.board_pb2 import BoardStackupDielectricType, BoardStackupL
 from kipy.proto.board.board_rules_pb2 import (
     CustomRuleConstraintType,
     CustomRuleLayerMode,
+    DrcErrorType,
 )
 from kipy.proto.board.board_types_pb2 import (
     BoardLayer,
@@ -42,6 +43,7 @@ from kipy.proto.common.types import (
     DocumentSpecifier,
     MapMergeMode,
     MinOptMax,
+    RuleSeverity,
     project_settings_pb2,
 )
 from kipy.util.board_layer import is_copper_layer
@@ -526,7 +528,8 @@ def _pad_row(data: dict) -> str:
 
 
 def _footprint_data(footprint, *, detail: bool = False) -> dict:
-    """A placed footprint; with ``detail`` also its courtyard, its texts and its pads."""
+    """A placed footprint with its courtyard; with ``detail`` also its texts and its pads."""
+    box = _courtyard(footprint)
     data = {
         "reference": _reference(footprint),
         "footprint": str(footprint.definition.id),
@@ -534,10 +537,9 @@ def _footprint_data(footprint, *, detail: bool = False) -> dict:
         "position": _at(footprint.position),
         "rotation": number(footprint.orientation.degrees),
         "side": "back" if footprint.layer == BoardLayer.BL_B_Cu else "front",
+        "courtyard": None if box is None else courtyard_data(*box),
     }
     if detail:
-        box = _courtyard(footprint)
-        data["courtyard"] = None if box is None else courtyard_data(*box)
         data["texts"] = [
             _field_data(getattr(footprint, f"{name}_field"), name)
             for name in ("reference", "value")
@@ -625,6 +627,7 @@ def _shape_data(shape) -> dict:
         points = [n.point for p in shape.polygons for n in p.outline.nodes if n.has_point]
     return {
         "id": shape.id.value,
+        "layer": layer_name(shape.layer),
         "kind": kind,
         "points": [_at(point) for point in points],
         "radius": radius,
@@ -632,14 +635,16 @@ def _shape_data(shape) -> dict:
     }
 
 
-def _shape_row(data: dict) -> str:
+def _shape_row(data: dict, *, layer: bool = False) -> str:
+    """``layer`` is for where the shapes are not all on one layer, as the outline is."""
     points = [xy(point) for point in data["points"]]
     if data["kind"] in ("rect", "line"):
         geometry = f"{data['kind']} {points[0]} -> {points[1]}"
     else:
         geometry = " ".join([data["kind"], *points])
+    where = f"{data['layer']}  " if layer else ""
     radius = data["radius"] or data["corner_radius"]
-    return f"{data['id'][:8]}  {geometry}" + (f"  radius {num(radius)}" if radius else "")
+    return f"{data['id'][:8]}  {where}{geometry}" + (f"  radius {num(radius)}" if radius else "")
 
 
 def _track_data(track) -> dict:
@@ -914,6 +919,7 @@ def _board_contents(data: dict) -> list[str]:
         "footprints": ("footprints", lambda footprint: _footprint_lines(footprint)[0]),
         "pads": ("pads", lambda pad: f"{pad['reference']}.{_pad_row(pad)}"),
         "outline": ("outline", _shape_row),
+        "shapes": ("shapes", lambda shape: _shape_row(shape, layer=True)),
         "tracks": ("tracks", _track_row),
         "vias": ("vias", _via_row),
         "zones": ("zones", _zone_row),
@@ -1025,9 +1031,11 @@ def _cmd_show(args):
             emit(args, {"net": net_name, "pads": pads, **copper, "zones": zones}, _board_contents)
             return
 
+        shapes = [_shape_data(shape) for shape in board.get_shapes()]
         data = {
             "footprints": [_footprint_data(f) for f in footprints],
-            "outline": [_shape_data(s) for s in _edge_shapes(board)],
+            "outline": [shape for shape in shapes if shape["layer"] == "Edge.Cuts"],
+            "shapes": [shape for shape in shapes if shape["layer"] != "Edge.Cuts"],
             **copper,
             "zones": zones,
             "keepouts": [_keepout_data(*found) for found in _keepouts(areas, footprints)],
@@ -1796,6 +1804,122 @@ def _cmd_drc(args):
     emit(args, data, lambda data: violation_lines(data) or ["DRC reported no violations"])
 
 
+@dataclass
+class _End:
+    """What a ratsnest line can end on: a pad, a track, a via or the fill of a zone."""
+
+    kind: str
+    key: str
+    """The object's ID, or for a pad REF.NUMBER."""
+    net: str
+    reference: str = ""
+    anchors: tuple = ()
+    """The points where KiCad attaches the line: the ends of a track, else the centre."""
+    fill: tuple = ()
+    """Of a zone, which the line meets wherever the fill comes nearest."""
+
+    def meets(self, start) -> tuple | None:
+        """Where the line that starts at ``start`` ends on this object."""
+        if self.fill:
+            nearest = min((gap(Shape((start,)), shape) for shape in self.fill), key=lambda g: g[0])
+            return nearest[2]
+        return min(self.anchors, key=lambda anchor: math.dist(anchor, start), default=None)
+
+
+def _ends(board, footprints) -> dict[str, _End]:
+    """Everything a ratsnest line can end on, by ID."""
+    ends = {}
+    for footprint in footprints:
+        reference = _reference(footprint)
+        for pad in footprint.definition.pads:
+            key = f"{reference}.{pad.number}"
+            ends[pad.id.value] = _End("pad", key, pad.net.name, reference, (_xy(pad.position),))
+    for track in board.get_tracks():
+        anchors = (_xy(track.start), _xy(track.end))
+        ends[track.id.value] = _End("track", track.id.value, track.net.name, anchors=anchors)
+    for via in board.get_vias():
+        anchors = (_xy(via.position),)
+        ends[via.id.value] = _End("via", via.id.value, via.net.name, anchors=anchors)
+    for zone in board.get_zones():
+        if not zone.is_rule_area():
+            net = zone.net.name if zone.net is not None else ""
+            fill = tuple(s for x in zone.filled_polygons.values() for s in polygon_shapes(x))
+            ends[zone.id.value] = _End("zone", zone.id.value, net, fill=fill)
+    return ends
+
+
+def _end_data(end: _End, place) -> dict:
+    is_pad = end.kind == "pad"
+    return {
+        "kind": end.kind,
+        "pad": end.key if is_pad else None,
+        "id": None if is_pad else end.key,
+        "position": None if place is None else {"x": mm(place[0]), "y": mm(place[1])},
+    }
+
+
+def _end_row(data: dict) -> str:
+    if data["kind"] == "pad":
+        return data["pad"]
+    place = "" if data["position"] is None else f" @{xy(data['position'])}"
+    return f"{data['kind']} {data['id'][:8]}{place}"
+
+
+def _cmd_ratsnest(args):
+    with _board(args) as board:
+        footprints = board.get_footprints()
+        known = {_reference(footprint) for footprint in footprints}
+        for reference in args.references:
+            if reference not in known:
+                raise CliError(f"no footprint with reference {reference}")
+        severities = board.get_design_rules().rules.severities
+        if severities.get(DrcErrorType.DRCET_UNCONNECTED_ITEMS) == RuleSeverity.RS_IGNORE:
+            raise CliError(
+                "the board's rules ignore unconnected items, so KiCad does not report them: "
+                "give them a severity again in Board Setup > Design Rules > Violation Severity"
+            )
+        if board.get_zones():
+            # A zone connects what its fill reaches, and the fill goes stale as things move.
+            refill_zones(board)
+            board.save()
+        violations = run_drc(board, schematic_parity=False)
+        ends = _ends(board, footprints)
+    connections = []
+    for violation in violations:
+        if violation.type != "UNCONNECTED_ITEMS" or len(violation.ids) != 2:
+            continue
+        # KiCad names the two objects and the point on the first where the line starts.
+        first, second = (ends.get(item) or _End("item", item, "") for item in violation.ids)
+        if args.references and not {first.reference, second.reference} & set(args.references):
+            continue
+        start = _xy(violation.position)
+        end = second.meets(start)
+        connections.append(
+            {
+                "net": first.net or second.net or None,
+                "from": _end_data(first, start),
+                "to": _end_data(second, end),
+                "length": None if end is None else mm(math.dist(start, end)),
+            }
+        )
+    connections.sort(key=lambda connection: -(connection["length"] or 0))
+    total = number(sum(connection["length"] or 0 for connection in connections))
+    emit(args, {"connections": connections, "total_length": total}, _ratsnest_lines)
+
+
+def _ratsnest_lines(data: dict) -> list[str]:
+    connections = data["connections"]
+    if not connections:
+        return ["no open connections"]
+    lines = [
+        f"{connection['net'] or 'no net'}: {_end_row(connection['from'])} -> "
+        f"{_end_row(connection['to'])}  {num(connection['length'])}"
+        for connection in connections
+    ]
+    count = "1 open connection" if len(connections) == 1 else f"{len(connections)} open connections"
+    return [*lines, f"{count}, {num(data['total_length'])} in all"]
+
+
 def _cmd_rules(args):
     # The net class and rule commands end by showing the rules, with arguments of their own.
     wanted = {key: getattr(args, key, None) for key in _BOARD_CONSTRAINTS}
@@ -2436,6 +2560,20 @@ def register(subparsers, common) -> None:
     )
     p.add_argument(
         "--no-parity", action="store_true", help="skip the comparison with the schematic"
+    )
+
+    p = command(
+        "ratsnest",
+        _cmd_ratsnest,
+        "list the connections still to be routed, longest first: the net, the two objects "
+        "that KiCad's ratsnest line joins (REF.PAD, or a track, via or zone with the point "
+        "the line ends on) and the length of the line. Zones are refilled and DRC is run for it",
+    )
+    p.add_argument(
+        "references",
+        nargs="*",
+        metavar="REF",
+        help="only the connections that end on a pad of these footprints",
     )
 
     p = command(
