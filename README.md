@@ -90,7 +90,8 @@ shuts the background server down.
 The editor has to be open in KiCad already, the schematic editor for the schematic commands and
 the PCB editor for `pcb`, because the API cannot open one. A KiCad that has the project open
 without it gets no server beside it: the command says what is missing and stops. `--gui` and
-`--headless` insist on the running KiCad or on the background server.
+`--headless` insist on the running KiCad or on the background server; `--headless` is refused for
+a document that the running KiCad has open, whose copy would overwrite the server's changes.
 
 The same package is usable from Python:
 

@@ -177,7 +177,8 @@ def _library(args):
     """For library-only commands: use the project's server if there is a project, otherwise a
     server that is not bound to any project."""
     path = resolve_schematic(args.file, required=False)
-    with connect(path if path is not None and path.exists() else None) as kicad:
+    project = path if path is not None and path.exists() else None
+    with connect(project, libraries_only=True) as kicad:
         yield kicad
 
 
@@ -1285,8 +1286,8 @@ def _add_kicad_choice(parser, default) -> None:
         action="store_const",
         const="headless",
         default=default,
-        help="work in the project's background server, also when a running KiCad has the "
-        "design or its project open",
+        help="work in the project's background server, also beside a running KiCad that has "
+        "the project open, though not on a document that this KiCad has open itself",
     )
 
 

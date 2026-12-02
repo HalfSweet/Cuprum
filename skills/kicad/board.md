@@ -42,10 +42,11 @@
   the command. A net named by a local label is `/NAME` here; `--net NAME` finds it too.
 - `pcb sync` is KiCad's "update PCB from schematic", for which every symbol needs a footprint
   (`set REF --footprint LIB:NAME`, found with `find --footprint`). It adds footprints for new
-  symbols, updates changed ones, reassigns pad nets and prints the changes. Footprints whose symbol
-  is gone are only removed with `--delete-extra`. A symbol that was deleted and placed again is a
-  new one and gets a second footprint, unless `--by-reference` keeps the placed one. Change the
-  circuit in the schematic and sync again; never patch nets on the board.
+  symbols, updates changed ones, reassigns pad nets and prints the changes. A symbol given another
+  footprint gets it where the old one stood, turned the same way. Footprints whose symbol is gone
+  are only removed with `--delete-extra`. A symbol that was deleted and placed again is a new one
+  and gets a second footprint, unless `--by-reference` keeps the placed one. Change the circuit in
+  the schematic and sync again; never patch nets on the board.
 - `pcb outline` draws a rectangle from two corners or a polygon from more. `--radius` rounds
   the corners; in a polygon `X,Y:r=MM` gives one corner a radius of its own and `r=0` keeps it
   sharp. A rounded polygon is drawn as lines and arcs, each arc by its start, middle and end.

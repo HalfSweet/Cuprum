@@ -67,6 +67,7 @@ def connect(
     headless: bool | None = None,
     kicad_cli: str | None = None,
     timeout_ms: int = 60_000,
+    libraries_only: bool = False,
 ) -> KiCad:
     """Connect to KiCad and return kicad-python's ``KiCad`` object (usable as a context manager).
 
@@ -79,6 +80,11 @@ def connect(
     server beside it, unless ``headless=True`` asks for one: two KiCads on one project overwrite
     each other's project settings, and the user who opened it expects to see the work. That
     case raises :class:`EditorNotOpen`.
+
+    A GUI that has this very document open gets no background server beside it at all:
+    ``headless=True`` fails then. Each KiCad would hold its own copy, and the one that saves
+    later puts its copy over the other's changes. ``libraries_only`` says that the caller asks
+    about libraries and leaves the document alone, which is safe beside such a GUI.
 
     The background server is started when needed and keeps running after the script exits; shut
     it down with :func:`stop`. It opens the ``.kicad_sch`` / ``.kicad_pcb`` at ``path``, or creates
@@ -104,6 +110,8 @@ def connect(
             return gui
         if headless is False:
             raise RuntimeError(_no_gui(path))
+    elif path is not None and not libraries_only:
+        _refuse_second_copy(path, doc_type)
 
     socket, pid_file, log_file = _server_files(path)
     if not _alive(socket):
@@ -131,6 +139,31 @@ def connect(
     return kicad
 
 
+def in_memory(path: str | Path, *, timeout_ms: int = 60_000) -> KiCad | None:
+    """A connection to the KiCad that has the document at ``path`` in memory, or ``None`` when
+    none has and the file on disk is all there is.
+
+    A running GUI comes first, whatever ``--gui`` and ``--headless`` say, then the project's
+    background server. Nothing is started and nothing is opened.
+    """
+    path = Path(path).expanduser().resolve()
+    doc_type = _DOCUMENT_TYPES[path.suffix]
+    try:
+        gui = _gui(path, doc_type, timeout_ms)
+    except EditorNotOpen:
+        gui = None
+    if gui is not None:
+        _close_in_server(path, doc_type)
+        return gui
+    socket = _server_files(path)[0]
+    if _alive(socket):
+        kicad = KiCad(socket_path=f"ipc://{socket}", timeout_ms=timeout_ms)
+        if _is_open(kicad, doc_type):
+            return kicad
+        kicad.close()
+    return None
+
+
 def edit_project(path: str | Path, change) -> None:
     """Change the project file of the document at ``path``. ``change`` is called with the
     settings the file holds, as a dictionary, and alters them in place.
@@ -139,10 +172,13 @@ def edit_project(path: str | Path, change) -> None:
     whenever it saves a document, so a change made to the file under a running KiCad is lost.
     The project's background server is therefore shut down; the next :func:`connect` starts it
     again, with the change. A GUI that has the project open cannot be given the change, which
-    raises :class:`ProjectInGui`; as in :func:`connect`, none is looked for under ``--headless``.
+    raises :class:`ProjectInGui`. Under ``--headless`` the change is made for the background
+    server all the same, unless that GUI has the document itself open; see :func:`connect`.
     """
     path = Path(path).expanduser().resolve()
-    if default_headless is not True:
+    if default_headless is True:
+        _refuse_second_copy(path, _DOCUMENT_TYPES[path.suffix])
+    else:
         in_gui = f"KiCad has the project {path.stem} open and keeps its settings in memory"
         try:
             gui = _gui(path, _DOCUMENT_TYPES[path.suffix], 1000)
@@ -167,6 +203,21 @@ def edit_project(path: str | Path, change) -> None:
 def _no_gui(path: Path | None) -> str:
     what = "no running KiCad GUI" if path is None else f"no KiCad GUI has {path.name} open"
     return f"{what} (is the API server enabled in its preferences?)"
+
+
+def _refuse_second_copy(path: Path, doc_type) -> None:
+    """Fail when a running KiCad GUI has the document at ``path`` open, for a caller that is
+    about to work on it in the background server."""
+    try:
+        gui = _gui(path, doc_type, 1000)
+    except EditorNotOpen:
+        return  # only the project is open there
+    if gui is not None:
+        gui.close()
+        raise RuntimeError(
+            f"KiCad has {path.name} open and saves its own copy over what a background server "
+            "changes: leave out --headless to work there"
+        )
 
 
 def _close_in_server(path: Path | None, doc_type) -> None:
