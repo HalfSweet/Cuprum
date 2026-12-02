@@ -28,6 +28,14 @@ from cuprum.tasks import run_task
 
 _AT = re.compile(r"\(at (-?[\d.]+) (-?[\d.]+)(?: (-?[\d.]+))?\)")
 _TEXT_OPENERS = ("(gr_text ", "(fp_text ", "(property ")
+_TRANSFORM = re.compile(
+    r"\(transform\s*\(translate (-?[\d.]+) (-?[\d.]+)\)\s*\(rotate (-?[\d.]+)\)"
+)
+# The board file keeps the children of a footprint relative to it, with two exceptions: the
+# angle of these is the one they have on the board,
+_TURNING_CHILDREN = ("(pad ", "(property ", "(fp_text ")
+# and these are kept where they are on the board altogether.
+_BOARD_FRAME_CHILDREN = {"(dimension": "dimension", "(image": "image", "(barcode": "barcode"}
 _SETUP = re.compile(r"^\t\(setup\b", re.MULTILINE)
 _BOARD_THICKNESS = re.compile(r"(^\t\(general\s+\(thickness\s+)[\d.]+", re.MULTILINE)
 _STACKUP_KINDS = {
@@ -236,7 +244,9 @@ def text_angles(board: Board, item_ids) -> dict[str, float]:
     return {item_id: float(match[3] or 0) for item_id, match in spans.items()}
 
 
-def set_text_angles(board: Board, angles: dict[str, float]) -> bool:
+def set_text_angles(
+    board: Board, angles: dict[str, float], kept: dict[str, str] | None = None
+) -> bool:
     """Turn board texts to the given angles in degrees, counter-clockwise as drawn.
 
     Setting a text's angle through the API changes what the API reports back, but not the angle
@@ -245,10 +255,16 @@ def set_text_angles(board: Board, angles: dict[str, float]) -> bool:
     copy. The saved file is the only way to it, so this saves the board, rewrites the angles
     there and has KiCad load the file again. Texts that already have their angle are left alone;
     returns whether anything had to be rewritten.
+
+    ``kept`` is for `update_footprints`: footprints, by ID, as the saved board had them, to be
+    put back but for their fields.
     """
     board.save()
     path = _board_file(board)
-    content = path.read_text()
+    saved = content = path.read_text()
+    for item_id, before in (kept or {}).items():
+        start, end = _footprint_span(content, item_id)
+        content = content[:start] + _with_fields_of(before, content[start:end]) + content[end:]
     edits = []
     for item_id, match in _angle_spans(content, angles).items():
         degrees = angles[item_id] % 360
@@ -256,10 +272,30 @@ def set_text_angles(board: Board, angles: dict[str, float]) -> bool:
             edits.append((match.start(), match.end(), f"(at {match[1]} {match[2]} {degrees:g})"))
     for start, end, position in sorted(edits, reverse=True):
         content = content[:start] + position + content[end:]
-    if edits:
+    if content != saved:
         path.write_text(content)
         board.revert()
-    return bool(edits)
+    return content != saved
+
+
+def _footprint_span(content: str, item_id: str) -> tuple[int, int]:
+    """Where the saved board keeps the footprint with this ID."""
+    own = content.find(f'(uuid "{item_id}")')
+    start = content.rfind("(footprint ", 0, own)
+    if own < 0 or start < 0:
+        raise RuntimeError(f"the saved board has no footprint {item_id}")
+    return start, _list_end(content, start)
+
+
+def _with_fields_of(footprint: str, other: str) -> str:
+    """The text of a footprint with its fields replaced by those of another copy of it."""
+    fields = [other[a:b] for a, b in _child_spans(other) if other.startswith("(property ", a)]
+    places = [(a, b) for a, b in _child_spans(footprint) if footprint.startswith("(property ", a)]
+    if len(fields) != len(places):
+        return other
+    for (start, end), field in reversed(list(zip(places, fields, strict=True))):
+        footprint = footprint[:start] + field + footprint[end:]
+    return footprint
 
 
 def _footprint_text_ids(footprint) -> list[str]:
@@ -267,28 +303,114 @@ def _footprint_text_ids(footprint) -> list[str]:
     return list(dict.fromkeys(text.id.value for text in texts if isinstance(text, BoardText)))
 
 
-def update_footprints(board: Board, footprints, *, turned=None, angles=None):
-    """Update footprints through the API without losing the angles of their texts (see
-    `set_text_angles`).
+def update_footprints(board: Board, footprints, *, angles=None):
+    """Update footprints of which only the fields have changed. ``angles`` maps text IDs to
+    angles asked for explicitly. Returns the footprints as they are afterwards.
 
-    ``turned`` maps a footprint ID to the degrees its rotation changes by, so that its texts turn
-    with it; ``angles`` maps text IDs to angles asked for explicitly. Returns the footprints as
-    they are afterwards.
+    KiCad replaces an updated footprint by one that it rebuilds from the message, which has the
+    children at their places on the board in whole nanometres. Taken back to the frame of a
+    footprint that is not at a multiple of 90 degrees, coordinates come out a nanometre off,
+    and DRC then reports a footprint that differs from its library copy. So such a footprint
+    is put back in the saved board as it was, but for its fields, along with the angles of the
+    texts (see `set_text_angles`). The API cannot update a field on its own.
     """
     footprints = list(footprints)
-    turns = {
-        item_id: (turned or {}).get(footprint.id.value, 0.0)
-        for footprint in footprints
-        for item_id in _footprint_text_ids(footprint)
-    }
-    wanted = {
-        item_id: angle + turns[item_id] for item_id, angle in text_angles(board, turns).items()
-    }
+    texts = [item_id for footprint in footprints for item_id in _footprint_text_ids(footprint)]
+    wanted = text_angles(board, texts)
     wanted.update(angles or {})
+    content = _board_file(board).read_text()
+    kept = {}
+    for footprint in footprints:
+        if footprint.orientation.degrees % 90:
+            start, end = _footprint_span(content, footprint.id.value)
+            kept[footprint.id.value] = content[start:end]
     updated = board.update_items(footprints)
-    if set_text_angles(board, wanted):
+    if set_text_angles(board, wanted, kept):
         updated = board.get_items_by_id([footprint.id for footprint in updated])
     return updated
+
+
+def _child_spans(content: str, start: int = 0):
+    """Where the lists directly inside the list that opens at ``start`` begin and end."""
+    quoted, index = False, start + 1
+    while True:
+        char = content[index]
+        if quoted:
+            if char == "\\":
+                index += 1
+            elif char == '"':
+                quoted = False
+        elif char == '"':
+            quoted = True
+        elif char == ")":
+            return
+        elif char == "(":
+            stop = _list_end(content, index)
+            yield index, stop
+            index = stop - 1
+        index += 1
+
+
+def _half_turn(degrees: float) -> float:
+    """An angle the way KiCad writes one: above -180 and up to 180 degrees."""
+    return 180 - (180 - degrees) % 360
+
+
+def place_footprints(board: Board, places: dict[str, tuple[Vector2 | None, float | None]]) -> None:
+    """Move and turn footprints: ``{footprint ID: (position or None, degrees or None)}``, the
+    degrees counter-clockwise as seen from the front. Texts and fields turn with the footprint.
+
+    The API has no command for this. Updating a footprint makes KiCad replace it by one rebuilt
+    from the message, which has the children at their places on the board in whole nanometres
+    and shapes as the board shows them. Turned to an angle that is not a multiple of 90 degrees
+    and taken back to the footprint's own frame, coordinates come out a nanometre off and
+    rectangles as polygons, so that DRC reports a footprint that differs from its library
+    copy. The canvas of a running editor goes on drawing pads of the footprint it replaced.
+    And kicad-python moves the outline of a zone that belongs to the footprint, which KiCad
+    keeps relative to the footprint, so that a rule area lands twice as far as the footprint
+    went.
+
+    The saved board has the place of a footprint in one list, its transform, and the children
+    relative to it; only the angles of pads, fields and texts are kept as they are on the
+    board. So the transform and those angles are rewritten there and KiCad loads the file
+    again, as for text angles.
+    """
+    board.save()
+    path = _board_file(board)
+    content = path.read_text()
+    for item_id, (position, degrees) in places.items():
+        start, end = _footprint_span(content, item_id)
+        block = content[start:end]
+        transform = _TRANSFORM.search(block)
+        if transform is None:
+            raise RuntimeError(f"{path.name} keeps the place of a footprint in a way unknown here")
+        x, y, was = transform[1], transform[2], float(transform[3])
+        if position is not None:
+            x, y = _decimal(position.x / 1e6), _decimal(position.y / 1e6)
+        turn = 0.0 if degrees is None else (degrees - was) % 360
+        rotate = _decimal(_half_turn(was + turn))
+        edits = [
+            (
+                transform.start(),
+                transform.end(),
+                f"(transform (translate {x} {y}) (rotate {rotate})",
+            )
+        ]
+        for child, stop in _child_spans(block):
+            for opener, kind in _BOARD_FRAME_CHILDREN.items():
+                if block.startswith(opener, child):
+                    raise RuntimeError(
+                        f"a footprint that holds a {kind} can only be moved in KiCad itself"
+                    )
+            at = _AT.search(block, child, stop)
+            if turn and at is not None and block.startswith(_TURNING_CHILDREN, child):
+                angle = _decimal(_half_turn(float(at[3] or 0) + turn))
+                edits.append((at.start(), at.end(), f"(at {at[1]} {at[2]} {angle})"))
+        for first, last, text in sorted(edits, reverse=True):
+            block = block[:first] + text + block[last:]
+        content = content[:start] + block + content[end:]
+    path.write_text(content)
+    board.revert()
 
 
 def stackup_names(stackup) -> list[str]:

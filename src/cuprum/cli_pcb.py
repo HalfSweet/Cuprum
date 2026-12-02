@@ -22,7 +22,7 @@ from kipy.board_types import (
     Zone,
 )
 from kipy.errors import ApiError
-from kipy.geometry import Angle, PolyLine, PolyLineNode, Vector2
+from kipy.geometry import PolyLine, PolyLineNode, Vector2
 from kipy.project import Project
 from kipy.project_types import NetClass, NetClassAssignments, NetClassPatternAssignment
 from kipy.proto.board.board_commands_pb2 import CustomRulesStatus
@@ -51,6 +51,7 @@ from cuprum.board import (
     layer_from_name,
     layer_name,
     pad_layer,
+    place_footprints,
     refill_zones,
     reset_stackup,
     run_drc,
@@ -1002,27 +1003,22 @@ def _cmd_move(args):
         raise CliError("nothing to do: give a position, --rot or --side")
     with _board(args) as board:
         footprint = _find_footprint(board, args.reference)
-        was = [(key, item.net.name) for key, item in _routed(board).items()]
         if args.side is not None:
             on_back = footprint.layer == BoardLayer.BL_B_Cu
             if on_back != (args.side == "back"):
                 board.flip_items(footprint)
-                footprint = board.get_items_by_id(footprint.id)[0]
         # Position and rotation go last, so the result does not depend on how the flip moved
         # or turned the footprint.
-        turned = {}
-        if args.at is not None:
-            footprint.position = _point(args.at)
-        if args.rot is not None:
-            turned[footprint.id.value] = args.rot - footprint.orientation.degrees
-            footprint.orientation = Angle.from_degrees(args.rot)
         if args.at is not None or args.rot is not None:
-            footprint = update_footprints(board, [footprint], turned=turned)[0]
+            position = None if args.at is None else _point(args.at)
+            try:
+                place_footprints(board, {footprint.id.value: (position, args.rot)})
+            except RuntimeError as error:
+                raise CliError(f"{args.reference}: {error}") from None
         board.save()
+        footprint = board.get_items_by_id(footprint.id)[0]
         data = {"footprints": [_footprint_data(footprint, detail=True)]}
         emit(args, data, _footprint_listing(pads=args.pads))
-        for remark in _renetted(was, _routed(board)):
-            note(remark)
 
 
 def _cmd_add(args):
@@ -1030,13 +1026,17 @@ def _cmd_add(args):
         footprint = board.place_footprint_from_library(
             args.lib_id,
             _point(args.at),
-            orientation=Angle.from_degrees(args.rot),
             layer=BoardLayer.BL_B_Cu if args.side == "back" else BoardLayer.BL_F_Cu,
         )
         footprint.reference_field.text.value = args.ref
         # Without this KiCad treats the footprint as a leftover whose symbol was deleted.
         footprint.attributes.not_in_schematic = True
         footprint = update_footprints(board, [footprint])[0]
+        # Turned last, as in 'move': KiCad would turn the footprint before flipping it to the
+        # back, which leaves it at another angle than the one asked for.
+        if args.rot is not None and (footprint.orientation.degrees - args.rot) % 360:
+            place_footprints(board, {footprint.id.value: (None, args.rot)})
+            footprint = board.get_items_by_id(footprint.id)[0]
         board.save()
         data = {"footprints": [_footprint_data(footprint, detail=True)]}
         emit(args, data, _footprint_listing(pads=True))
@@ -1237,8 +1237,7 @@ def _routed(board) -> dict:
 def _renetted(was, now: dict) -> list[str]:
     """A remark for the tracks and vias that are on another net than ``was``, pairs of an ID and
     a net name, has for them. KiCad gives the tracks and vias that connect one net, that of the
-    pad they lead to, unless pads of two nets are among them; it does so for new copper and for
-    copper that a moved pad lands on."""
+    pad they lead to, unless pads of two nets are among them."""
     moved: dict[tuple[str, str], list[str]] = {}
     for key, name in was:
         item = now.get(key)
@@ -2184,7 +2183,7 @@ def register(subparsers, common) -> None:
     p.add_argument("lib_id", metavar="LIB:FOOTPRINT")
     p.add_argument("at", metavar="X,Y")
     p.add_argument("--ref", required=True, help="reference, e.g. H1")
-    p.add_argument("--rot", type=float, default=0.0, metavar="DEGREES")
+    p.add_argument("--rot", type=float, metavar="DEGREES", help="absolute rotation")
     p.add_argument("--side", choices=["front", "back"], default="front")
 
     p = command("outline", _cmd_outline, "draw the board outline on Edge.Cuts")

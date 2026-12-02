@@ -119,6 +119,13 @@ Each workaround is explained where it lives in the code; they are worth reportin
 - The angle of a board text set through the API is reported back but not drawn, checked or
   saved, and every update of a text or of its footprint through the API resets the real one.
   Cuprum writes the angle into the saved board and has KiCad load it again (`board.py`).
+- A footprint updated through the API is replaced by one rebuilt from where its parts are on
+  the board, in whole nanometres. At an angle that is not a multiple of 90 degrees it then
+  differs from its library copy, and a running editor keeps drawing the pads of the footprint
+  it replaced. kicad-python also moves the outline of a keepout inside the footprint, which
+  KiCad keeps relative to the footprint. `pcb move` rewrites the footprint's place in the saved
+  board and has KiCad load it again; a change of its fields puts the rest of the footprint
+  back the same way (`board.py`).
 - The command that writes the board stackup is declared in the API but has no handler, and a
   stackup does not follow a change of the layer count. `pcb stackup` rewrites the stackup in the
   saved board and has KiCad load it again; `pcb layers` drops a stackup that no longer fits
