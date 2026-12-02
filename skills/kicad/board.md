@@ -1,7 +1,7 @@
 # Board work with `cuprum pcb`
 
     pcb sync [--delete-extra] [--by-reference] [-v]
-    pcb show [REF...] [--net NET]
+    pcb show [REF...] [--net NET] [--pads]
     pcb at X,Y [--radius MM]
     pcb gap OBJECT OBJECT
     pcb move REF [X,Y] [--rot DEGREES] [--side front|back] [--pads]
@@ -9,9 +9,10 @@
         [--rot DEGREES] [--size MM] [--hide | --show]
     pcb add LIB:FOOTPRINT X,Y --ref REF [--rot DEGREES] [--side front|back]
     pcb outline X,Y[:r=MM] X,Y[:r=MM] [X,Y[:r=MM]...] [--radius MM] [--replace]
-    pcb track STEP... [--layer L] [--width MM] [--net NET] [--via-size MM] [--via-drill MM]
-        [--diagonal middle|start|end] [--chamfer MM] [--exact]
-    pcb via POSITION... [--array COLSxROWS --pitch MM|DX,DY] [--net NET] [--size MM] [--drill MM]
+    pcb track STEP... | --from FILE [--layer L] [--width MM] [--net NET] [--via-size MM]
+        [--via-drill MM] [--diagonal middle|start|end] [--chamfer MM] [--exact] [--dry-run]
+    pcb via POSITION... | --from FILE [--array COLSxROWS --pitch MM|DX,DY] [--net NET]
+        [--size MM] [--drill MM] [--dry-run]
     pcb zone NET X,Y X,Y [X,Y...] | --edit ID [NET] [X,Y...]
         [--layer L,L] [--name N] [--priority N] [--clearance MM] [--min-width MM]
         [--solid | --thermal] [--thermal-gap MM] [--spoke-width MM] [--islands remove|keep|MM2]
@@ -19,7 +20,7 @@
         [--layer L,L] [--name N] [--no tracks,vias,copper,pads,footprints]
     pcb fill
     pcb text TEXT X,Y [--layer L] [--size MM] [--rot DEGREES]
-    pcb edit [ID...] [--net NET] --width MM
+    pcb edit [ID...] [--net NET] [--width MM] [--via-size MM] [--via-drill MM]
     pcb edit ID [--at X,Y] [--text TEXT] [--size MM] [--rot DEGREES]
     pcb rm ID_OR_REF...
     pcb rules [--CONSTRAINT MM...]
@@ -28,8 +29,9 @@
         [--layer L|outer|inner] | NAME --remove]
     pcb netclass NAME [--clearance MM] [--track-width MM] [--via-size MM] [--via-drill MM]
         [--nets PATTERN...] [--release PATTERN...] [--remove]
-    pcb layers [COUNT]
-    pcb stackup [LAYER=MM...] [--type|--epsilon-r|--loss-tangent LAYER=VALUE...]
+    pcb layers [COUNT] [--drop]
+    pcb stackup [LAYER=MM...] [--board-thickness MM]
+        [--type|--epsilon-r|--loss-tangent LAYER=VALUE...]
     pcb drc [--no-parity]
     pcb ratsnest [REF...]
     pcb render [--layers L,L,...] [--area X,Y X,Y] [--dpi N] [--out DIR]
@@ -56,8 +58,9 @@
 - `pcb show` lists footprints, outline, drawings on other layers (`shapes`), tracks, vias, zones,
   keepouts (also those that are part of a footprint, which move with it) and text with their IDs;
   `pcb show REF` a footprint's courtyard (the box other parts must stay out of), reference text and
-  each pad's net, centre, size and kind, and the layer of a pad that is not on the front;
-  `pcb show --net NET` one net's pads and copper.
+  each pad's net, centre, size along X and Y (`rotN`: turned that far out of it) and kind, and the
+  layer of a pad that is not on the front; `pcb show --net NET` one net's pads and copper;
+  `pcb show --pads` the board with every footprint in that detail.
 - `pcb at X,Y` lists the copper under a position, layer by layer, and with `--radius MM` what is
   near it and how far. `pcb gap A B` measures copper to copper between two objects (`REF.PAD`, a
   reference, or the ID of a track, via or zone) on each layer they share, as DRC measures it.
@@ -77,17 +80,24 @@
   path stay put. `--exact` draws straight between positions.
 - `pcb track` and `pcb via` print a `note:`, which stops nothing, when the new copper lies on copper
   of another net, a track end touches no other copper of its net, or a track doubles back.
+- For many connections, `--from FILE` (`-`: stdin) takes the arguments of one `pcb track` or
+  `pcb via` per line and makes all of it at once; a line can start on the copper of one before it.
+  `--dry-run` makes nothing and prints each segment with its gap to the nearest copper of another
+  net.
 - KiCad gives tracks and vias that connect the net of the pad they lead to, whatever `--net` said:
   a `note:` names what changed net. DRC reports no short for it. `pcb move` changes no net: a pad
   moved onto another net's track is a short.
 - Set up net classes before routing: `pcb netclass Power --track-width 0.5 --nets +5V +3V3 GND`. A
-  class only sets the width of tracks drawn afterwards; `pcb edit --net NET --width MM` changes the
-  ones already there. `--release PATTERN` takes an assignment back, `--remove` the class.
+  class only sets the sizes of tracks and vias made afterwards; `pcb edit --net NET --width MM
+  --via-size MM --via-drill MM` changes the ones already there. `--release PATTERN` takes an
+  assignment back, `--remove` the class.
 - For a board house's process, set its limits with `pcb rules`, which lists each constraint under
   the name of its option (`pcb rules --min-track 0.09 --edge-clearance 0.2`): DRC reports what
   falls below them, zone fills keep them. Net classes take the sizes to design with, above the
   limits; `pcb stackup` the build of the board; `pcb rule` what holds for some objects only, where
   it replaces the limit and so can loosen it too.
+- `pcb layers COUNT` sets the number of copper layers. Layers that still hold something are listed
+  and left alone; `--drop` deletes it with them.
 - `pcb rule NAME "CONDITION" --clearance MM` adds a requirement, in KiCad's rule language, for the
   pairs of objects A and B that the condition picks; DRC and zone fills follow it. A later rule
   overrides an earlier one, so an exception goes after the rule it relaxes. Conditions:

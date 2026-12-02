@@ -133,6 +133,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         args.handler(args)
     except (CliError, ApiError, KiCadConnectionError, RuntimeError, FileNotFoundError) as error:
+        sys.stdout.flush()  # what a command printed before it gave up comes first
         print(f"cuprum: {error}", file=sys.stderr)
         return 1
     return 0

@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import argparse
 import math
 import re
+import shlex
+import sys
 from contextlib import contextmanager
 from dataclasses import dataclass
-from functools import cache
+from functools import cache, cached_property
 from itertools import pairwise
+from pathlib import Path
 
 from kipy.board_rules import CustomRule, CustomRuleConstraint
 from kipy.board_types import (
+    ArcTrack,
     BoardArc,
     BoardCircle,
     BoardPolygon,
@@ -36,6 +41,7 @@ from kipy.proto.board.board_types_pb2 import (
     BoardLayer,
     IslandRemovalMode,
     PadType,
+    ViaType,
     ZoneConnectionStyle,
     ZoneType,
 )
@@ -86,7 +92,7 @@ from cuprum.cli_common import (
     violation_lines,
     xy,
 )
-from cuprum.copper import Shape, gap, pad_shape, polygon_shapes, track_shapes, via_shape
+from cuprum.copper import Grid, Shape, gap, pad_shape, polygon_shapes, track_shapes, via_shape
 from cuprum.export import render_board, render_board_area
 from cuprum.routing import (
     DIAGONAL_PLACES,
@@ -109,6 +115,7 @@ _DEFAULT_RENDER_LAYERS = "B.Cu,F.Cu,B.SilkS,F.SilkS,Edge.Cuts"
 _THERMAL_SPOKE_MM = 0.5
 _THERMAL_GAP_MM = 0.5
 _MIN_WIDTH_NM = 250_000  # what KiCad gives a new zone
+_NEAREST_WITHIN_NM = (1_000_000, 4_000_000, 16_000_000)  # how far 'nearest' looks, in turn
 _KEEPOUT_KINDS = ("tracks", "vias", "copper", "pads", "footprints")
 _RULE_CONSTRAINTS = {
     "clearance": CustomRuleConstraintType.CRCT_CLEARANCE,
@@ -209,6 +216,13 @@ class _Positions:
     def __init__(self, board):
         self.footprints = cache(board.get_footprints)
 
+    @cached_property
+    def _by_reference(self) -> dict[str, list]:
+        found: dict[str, list] = {}
+        for footprint in self.footprints():
+            found.setdefault(_reference(footprint), []).append(footprint)
+        return found
+
     def _candidates(self, token: str) -> list[tuple[Vector2, object]] | None:
         if _RELATIVE.fullmatch(token) or _AXIS.fullmatch(token):
             return None
@@ -220,7 +234,7 @@ class _Positions:
                 f"bad position {token!r}: expected X,Y in millimetres, REF.PAD, or @DX,DY, x=X "
                 "or y=Y relative to the position before"
             )
-        footprints = [f for f in self.footprints() if _reference(f) == reference]
+        footprints = self._by_reference.get(reference)
         if not footprints:
             raise CliError(f"no footprint with reference {reference}")
         pads = [p for f in footprints for p in f.definition.pads]
@@ -267,10 +281,11 @@ def _distance(a: Vector2, b: Vector2) -> float:
     return math.hypot(a.x - b.x, a.y - b.y)
 
 
-def _find_net(board, name: str):
+def _find_net(board, name: str, nets=None):
     """The net called ``name``. A net named by a local label carries its sheet path (``/VIN``);
-    the bare label name is accepted for it as long as that is unambiguous."""
-    nets = [net for net in board.get_nets() if net.name]
+    the bare label name is accepted for it as long as that is unambiguous. ``nets`` are the
+    board's nets, for a caller that has them already."""
+    nets = [net for net in (board.get_nets() if nets is None else nets) if net.name]
     exact = [net for net in nets if net.name == name]
     matches = exact or [net for net in nets if net.name.rsplit("/", 1)[-1] == name]
     if len(matches) == 1:
@@ -314,20 +329,55 @@ def _pad_copper(board, footprints) -> dict[str, dict]:
 
 
 class _Copper:
-    """The copper on the board as it is before a command adds to it: which net a point is on,
-    and which pads new copper runs into."""
+    """The copper a command plans against: what is on the board before the command adds to it,
+    and the tracks and vias the command has planned so far, which `add` hands over. It tells
+    which net a point is on and which copper new copper runs into."""
 
     def __init__(self, board, footprints):
         self.pads = [(f, pad) for f in footprints for pad in f.definition.pads]
         self.pad_copper = _pad_copper(board, footprints)
-        self.tracks = board.get_tracks()
-        self.vias = board.get_vias()
+        self.tracks = list(board.get_tracks())
+        self.vias = list(board.get_vias())
         self.zones = board.get_zones()
+        self.layers = _copper_layers(board)
+        self._on_board = len(self.tracks), len(self.vias)
+        # Where the pads are, and where the tracks and vias are once that is asked for.
+        self._pads = Grid()
+        for entry in self.pads:
+            layers = self.pad_copper.get(entry[1].id.value, {})
+            self._pads.add(entry, [shape for shapes in layers.values() for shape in shapes])
+        self._routed: Grid | None = None
 
-    def _pad_gap(self, pad, layer, start, end) -> float:
-        """The distance from a segment (a point, when both ends are the same) to the copper the
-        pad has on this layer, or on any layer when it is None."""
-        probe = Shape((start,) if start == end else (start, end))
+    def add(self, items) -> None:
+        """Count these tracks and vias, which the command has planned, as copper from here on."""
+        self.vias += [item for item in items if isinstance(item, Via)]
+        self.tracks += [item for item in items if not isinstance(item, Via)]
+        if self._routed is not None:
+            self._sort_in(items)
+
+    def made(self, items) -> None:
+        """Take these tracks and vias, as the board now holds them, for what was planned."""
+        tracks, vias = self._on_board
+        del self.tracks[tracks:], self.vias[vias:]
+        self._routed = None
+        self.add(items)
+
+    def _sort_in(self, items) -> None:
+        for item in items:
+            shapes = [via_shape(item)] if isinstance(item, Via) else track_shapes(item)
+            self._routed.add((item, shapes), shapes)
+
+    def _near(self, box, reach: float = 0.0) -> list[tuple]:
+        """The vias and tracks that may come within ``reach`` of the box, each with its
+        shapes."""
+        if self._routed is None:
+            self._routed = Grid()
+            self._sort_in([*self.vias, *self.tracks])
+        return self._routed.near(box, reach)
+
+    def _pad_gap(self, pad, layer, probe: Shape) -> float:
+        """The distance from the probe to the copper the pad has on this layer, or on any layer
+        when it is None."""
         return min(
             (
                 gap(probe, shape)[0]
@@ -338,30 +388,30 @@ class _Copper:
             default=math.inf,
         )
 
-    def _nets_at(self, point, layer, reach: float = 0.0):
+    def _nets_at(self, point, layer, reach: float = 0.0, ignore=()):
         """The net names of the pads, vias and tracks that come within ``reach`` of the point on
-        this layer (on any layer when it is None)."""
+        this layer (on any layer when it is None), less the tracks and vias whose id() is in
+        ``ignore``."""
         probe = Shape((point,))
-        for _footprint, pad in self.pads:
-            if self._pad_gap(pad, layer, point, point) <= reach:
+        for _footprint, pad in self._pads.near(probe.box, reach):
+            if self._pad_gap(pad, layer, probe) <= reach:
                 yield pad.net.name
-        for via in self.vias:
-            if gap(probe, via_shape(via))[0] <= reach:
-                yield via.net.name
-        for track in self.tracks:
-            if layer is not None and track.layer != layer:
+        for item, shapes in self._near(probe.box, reach):
+            on_layer = layer is None or isinstance(item, Via) or item.layer == layer
+            if not on_layer or id(item) in ignore:
                 continue
-            if any(gap(probe, shape)[0] <= reach for shape in track_shapes(track)):
-                yield track.net.name
+            if any(gap(probe, shape)[0] <= reach for shape in shapes):
+                yield item.net.name
 
     def net_at(self, point) -> str | None:
         """The net of the copper that covers this point."""
         return next((name for name in self._nets_at(point, None) if name), None)
 
-    def reaches(self, point, layer, net_name: str, width: int) -> bool:
+    def reaches(self, point, layer, net_name: str, width: int, ignore=()) -> bool:
         """Whether a track of this width that ends on this point touches copper of the net
-        there, which is what makes KiCad count the two as connected."""
-        if net_name in self._nets_at(point, layer, width / 2):
+        there, which is what makes KiCad count the two as connected. ``ignore`` holds the id()
+        of the tracks and vias that do not count: those of the track's own path."""
+        if net_name in self._nets_at(point, layer, width / 2, ignore):
             return True
         for zone in self.zones:
             if zone.net is None or zone.net.name != net_name or layer not in zone.layers:
@@ -371,40 +421,99 @@ class _Copper:
                 return True
         return False
 
-    def foreign(self, start, end, width: int, layer, net_name: str) -> list[str]:
+    def foreign(self, start, end, width: int, layer, net_name: str, ignore=()) -> list[str]:
         """The pads, tracks and vias of other nets that a track of this width, or a via of this
-        diameter when both ends are the same point and ``layer`` is None, lies on."""
+        diameter when both ends are the same point and ``layer`` is None, lies on. ``ignore``
+        is as for `reaches`: KiCad may have moved the path to another net than the one meant."""
         hits = []
-        for footprint, pad in self.pads:
-            if pad.net.name != net_name and self._pad_gap(pad, layer, start, end) < width / 2:
+        line = Shape((start,) if start == end else (start, end))
+        for footprint, pad in self._pads.near(line.box, width / 2):
+            if pad.net.name != net_name and self._pad_gap(pad, layer, line) < width / 2:
                 net = f"net {pad.net.name}" if pad.net.name else "no net"
                 hits.append(f"pad {_reference(footprint)}.{pad.number or '~'} ({net})")
         # KiCad would quietly move the new copper to the net it touches.
-        probe = Shape((start,) if start == end else (start, end), width / 2)
-        for track in self.tracks:
-            if track.net.name == net_name or (layer is not None and track.layer != layer):
-                continue
-            if any(gap(probe, shape)[0] == 0 for shape in track_shapes(track)):
-                hits.append(f"track {short_id(track)} (net {track.net.name})")
-        for via in self.vias:
-            if via.net.name != net_name and gap(probe, via_shape(via))[0] == 0:
-                hits.append(f"via {short_id(via)} (net {via.net.name})")
+        probe = Shape(line.points, width / 2)
+
+        def touched(item, shapes) -> bool:
+            on_layer = layer is None or isinstance(item, Via) or item.layer == layer
+            if not on_layer or id(item) in ignore or item.net.name == net_name:
+                return False
+            return any(gap(probe, shape)[0] == 0 for shape in shapes)
+
+        near = [item for item, shapes in self._near(probe.box) if touched(item, shapes)]
+        for kind in ("track", "via"):
+            hits += [
+                f"{kind} {short_id(item)} (net {item.net.name})"
+                for item in near
+                if isinstance(item, Via) == (kind == "via")
+            ]
         return hits
 
+    def nearest(self, shapes: list[Shape], layers: list, net_name: str):
+        """The pad, track or via of another net that comes closest to these shapes on these
+        layers, as (distance, the point on it, the footprint of a pad or None, the pad, track
+        or via); None when the layers hold no copper of another net. Zone fills are not looked
+        at: a refill makes way for new copper."""
+        left, top = (min(shape.box[axis] for shape in shapes) for axis in (0, 1))
+        right, bottom = (max(shape.box[axis] for shape in shapes) for axis in (2, 3))
+        best = None
 
-def _pick_net(board, copper: _Copper, given: str | None, resolved):
-    """The net for new copper: the one asked for, else the net of a pad named in the command,
-    else the net of the copper under the first or last point."""
-    if given:
-        return _find_net(board, given)
-    for _position, pad in resolved:
-        if pad is not None and pad.net.name:
-            return _find_net(board, pad.net.name)
-    for position, _pad in (resolved[0], resolved[-1]):
-        name = copper.net_at(_xy(position))
-        if name:
-            return _find_net(board, name)
-    raise CliError("cannot tell which net this belongs to; pass --net")
+        def measure(others, footprint, thing) -> None:
+            nonlocal best
+            for shape in shapes:
+                for other in others:
+                    distance, _, point = gap(shape, other)
+                    if best is None or distance < best[0]:
+                        best = (distance, point, footprint, thing)
+
+        # What lies beyond the reach is farther away than anything found within it.
+        for reach in (*_NEAREST_WITHIN_NM, math.inf):
+            for footprint, pad in self._pads.near((left, top, right, bottom), reach):
+                if pad.net.name != net_name:
+                    for layer, others in self.pad_copper.get(pad.id.value, {}).items():
+                        if layer in layers:
+                            measure(others, footprint, pad)
+            for item, others in self._near((left, top, right, bottom), reach):
+                if isinstance(item, Via):
+                    on_layer = any(x in layers for x in _via_span(item, self.layers))
+                else:
+                    on_layer = item.layer in layers
+                if on_layer and item.net.name != net_name:
+                    measure(others, None, item)
+            if best is not None and best[0] <= reach:
+                break
+        return best
+
+
+class _Routing:
+    """What a routing command plans against: the positions on the board, its copper and its
+    nets. A command can plan many routes, so the board is asked for each of them once."""
+
+    def __init__(self, board):
+        self.board = board
+        self.positions = _Positions(board)
+        self.copper = _Copper(board, self.positions.footprints())
+        self._nets = cache(board.get_nets)
+        self._netclasses: dict[str, object] = {}
+
+    def net(self, given: str | None, resolved):
+        """The net for new copper: the one asked for, else the net of a pad named in the
+        command, else the net of the copper under the first or last point."""
+        if given:
+            return _find_net(self.board, given, self._nets())
+        for _position, pad in resolved:
+            if pad is not None and pad.net.name:
+                return _find_net(self.board, pad.net.name, self._nets())
+        for position, _pad in (resolved[0], resolved[-1]):
+            name = self.copper.net_at(_xy(position))
+            if name:
+                return _find_net(self.board, name, self._nets())
+        raise CliError("cannot tell which net this belongs to; pass --net")
+
+    def netclass(self, net):
+        if net.name not in self._netclasses:
+            self._netclasses[net.name] = self.board.get_netclass_for_nets(net)[net.name]
+        return self._netclasses[net.name]
 
 
 def _project(board) -> Project:
@@ -421,10 +530,6 @@ def _project(board) -> Project:
         document.project.path = document.project.path.rstrip("/")
         project = Project(board.client, document)
     return project
-
-
-def _netclass(board, net):
-    return board.get_netclass_for_nets(net)[net.name]
 
 
 def _other_side(layer):
@@ -502,18 +607,25 @@ def _at(position) -> dict:
 
 
 def _pad_data(pad) -> dict:
+    """A pad as it lies on the board. ``width`` and ``height`` are its size along X and Y, and
+    ``angle`` is how far it is turned out of that, counter-clockwise, from -45 to 45 degrees:
+    0 for a pad that lies square with the axes, as in a footprint at 0, 90, 180 or 270."""
     copper = pad.padstack.copper_layers
-    width = height = None
+    width = height = angle = None
     if copper:
         width, height = copper[0].size.x, copper[0].size.y
-        if round(pad.padstack.angle.degrees) % 180 == 90:
-            width, height = height, width
+        angle = pad.padstack.angle.degrees % 180
+        if 45 < angle <= 135:
+            width, height, angle = height, width, angle - 90
+        elif angle > 135:
+            angle -= 180
     return {
         "number": pad.number or None,
         "net": pad.net.name or None,
         "position": _at(pad.position),
         "width": mm(width),
         "height": mm(height),
+        "angle": number(angle),
         "type": {PadType.PT_PTH: "thru", PadType.PT_SMD: "smd"}.get(pad.pad_type, "other"),
         "layer": pad_layer(pad),
     }
@@ -522,7 +634,8 @@ def _pad_data(pad) -> dict:
 def _pad_row(data: dict) -> str:
     parts = [f"{data['number'] or '~':<4} {data['net'] or '~':<20} @{xy(data['position'])}"]
     if data["width"] is not None:
-        parts.append(f"{num(data['width'])}x{num(data['height'])}")
+        turned = f" rot{data['angle']:g}" if data["angle"] else ""
+        parts.append(f"{num(data['width'])}x{num(data['height'])}{turned}")
     parts.append(pad_kind(data))
     return "  ".join(parts)
 
@@ -662,7 +775,7 @@ def _track_data(track) -> dict:
 def _track_row(data: dict) -> str:
     kind = "arc " if data["arc"] else ""
     return (
-        f"{data['id'][:8]}  {data['net'] or '~'}  {data['layer']}  "
+        f"{(data['id'] or '-')[:8]}  {data['net'] or '~'}  {data['layer']}  "
         f"w{num(data['width'])}  {kind}{xy(data['start'])} -> {xy(data['end'])}"
     )
 
@@ -679,7 +792,7 @@ def _via_data(via) -> dict:
 
 def _via_row(data: dict) -> str:
     return (
-        f"{data['id'][:8]}  {data['net'] or '~'}  @{xy(data['position'])}  "
+        f"{(data['id'] or '-')[:8]}  {data['net'] or '~'}  @{xy(data['position'])}  "
         f"{num(data['diameter'])}/{num(data['drill'])}"
     )
 
@@ -866,10 +979,7 @@ def _pieces(board, footprints=None) -> list[_Piece]:
         shapes = {track.layer: track_shapes(track)}
         pieces.append(_Piece("track", track.id.value, track.net.name, shapes, width=track.width))
     for via in board.get_vias():
-        # The padstack names the two layers the via runs between.
-        ends = [layers.index(x) for x in via.padstack.layers if x in layers]
-        span = layers[min(ends) : max(ends) + 1] if ends else layers
-        shapes = {layer: [via_shape(via)] for layer in span}
+        shapes = {layer: [via_shape(via)] for layer in _via_span(via, layers)}
         pieces.append(_Piece("via", via.id.value, via.net.name, shapes))
     for zone in board.get_zones():
         if zone.is_rule_area():
@@ -878,6 +988,13 @@ def _pieces(board, footprints=None) -> list[_Piece]:
         net = zone.net.name if zone.net is not None else ""
         pieces.append(_Piece("zone", zone.id.value, net, shapes))
     return pieces
+
+
+def _via_span(via, layers: list) -> list:
+    """Which of the board's copper layers, given front to back, a via has copper on: its
+    padstack names the two it runs between, and a via that names none goes through."""
+    ends = [layers.index(x) for x in via.padstack.layers if x in layers]
+    return layers[min(ends) : max(ends) + 1] if ends else layers
 
 
 def _closest(first: list[_Piece], second: list[_Piece], layer_a, layer_b):
@@ -915,8 +1032,14 @@ def _edge_shapes(board):
 
 def _board_contents(data: dict) -> list[str]:
     """The sections of 'pcb show', whichever of them the data has."""
+
+    def footprint_row(footprint: dict) -> str:
+        # A footprint that comes with its pads takes several lines, as 'pcb show REF' has them.
+        detail = "pads" in footprint
+        return "\n  ".join(_footprint_lines(footprint, courtyard=detail, pads=detail))
+
     rows = {
-        "footprints": ("footprints", lambda footprint: _footprint_lines(footprint)[0]),
+        "footprints": ("footprints", footprint_row),
         "pads": ("pads", lambda pad: f"{pad['reference']}.{_pad_row(pad)}"),
         "outline": ("outline", _shape_row),
         "shapes": ("shapes", lambda shape: _shape_row(shape, layer=True)),
@@ -1033,7 +1156,7 @@ def _cmd_show(args):
 
         shapes = [_shape_data(shape) for shape in board.get_shapes()]
         data = {
-            "footprints": [_footprint_data(f) for f in footprints],
+            "footprints": [_footprint_data(f, detail=args.pads) for f in footprints],
             "outline": [shape for shape in shapes if shape["layer"] == "Edge.Cuts"],
             "shapes": [shape for shape in shapes if shape["layer"] != "Edge.Cuts"],
             **copper,
@@ -1180,99 +1303,279 @@ def _merge_straight(points: list, widths: list) -> tuple[list, list]:
     return points, widths
 
 
-def _cmd_track(args):
+@dataclass
+class _Route:
+    """One connection of a routing command, planned: its net, its tracks and vias in the order
+    along the path, the ends that ought to meet copper, each as (verb, point, layer, width),
+    and the corners where the path turns back on itself."""
+
+    net: object
+    items: list
+    ends: list
+    sharp: list
+    line: int | None = None
+    """Where the route stands in the file of --from."""
+
+
+def _plan_track(args, routing: _Routing) -> _Route:
     steps = _path_steps(args.points)
     point_tokens = [token for kind, token in steps if kind == "point"]
     first_kind = next((kind for kind, _ in steps if kind != "width"), None)
     if first_kind != "point":
         raise CliError("a track starts at a position; use 'cuprum pcb via' for a lone via")
-    with _board(args) as board:
-        positions = _Positions(board)
-        resolved = positions.resolve(point_tokens)
-        copper = _Copper(board, positions.footprints())
-        net = _pick_net(board, copper, args.net, resolved)
-        netclass = _netclass(board, net)
-        width = _nm(args.width) if args.width is not None else netclass.track_width
+    resolved = routing.positions.resolve(point_tokens)
+    net = routing.net(args.net, resolved)
+    netclass = routing.netclass(net)
+    width = _nm(args.width) if args.width is not None else netclass.track_width
 
-        if args.layer is not None:
-            layer = _copper_layer(args.layer)
+    if args.layer is not None:
+        layer = _copper_layer(args.layer)
+    else:
+        # An SMD pad sits on one copper layer; start there. Otherwise start on the front.
+        first_pad = resolved[0][1]
+        layers = [x for x in first_pad.padstack.layers if is_copper_layer(x)] if first_pad else []
+        layer = layers[0] if len(layers) == 1 else BoardLayer.BL_F_Cu
+
+    # A via ends the run on one layer and starts the next one at the same point.
+    runs = [{"layer": layer, "points": [], "widths": [], "via": False}]
+    places = iter(_xy(position) for position, _pad in resolved)
+    for kind, value in steps:
+        run = runs[-1]
+        if kind == "width":
+            width = value
+        elif kind == "via":
+            run["via"] = True
+            layer = _copper_layer(value) if value else _other_side(run["layer"])
+            runs.append({"layer": layer, "points": run["points"][-1:], "widths": [], "via": False})
         else:
-            # An SMD pad sits on one copper layer; start there. Otherwise start on the front.
-            first_pad = resolved[0][1]
-            layers = (
-                [x for x in first_pad.padstack.layers if is_copper_layer(x)] if first_pad else []
-            )
-            layer = layers[0] if len(layers) == 1 else BoardLayer.BL_F_Cu
+            point = next(places)
+            if run["points"] and run["points"][-1] != point:
+                run["widths"].append(width)
+            if not run["points"] or run["points"][-1] != point:
+                run["points"].append(point)
 
-        # A via ends the run on one layer and starts the next one at the same point.
-        runs = [{"layer": layer, "points": [], "widths": [], "via": False}]
-        places = iter(_xy(position) for position, _pad in resolved)
-        for kind, value in steps:
-            run = runs[-1]
-            if kind == "width":
-                width = value
-            elif kind == "via":
-                run["via"] = True
-                layer = _copper_layer(value) if value else _other_side(run["layer"])
-                runs.append(
-                    {"layer": layer, "points": run["points"][-1:], "widths": [], "via": False}
-                )
-            else:
-                point = next(places)
-                if run["points"] and run["points"][-1] != point:
-                    run["widths"].append(width)
-                if not run["points"] or run["points"][-1] != point:
-                    run["points"].append(point)
-
-        items, sharp = [], []
-        for run in runs:
-            points, widths = run["points"], run["widths"]
-            if not args.exact and widths:
-                bent, bent_widths = [points[0]], []
-                for (start, end), leg_width in zip(pairwise(points), widths, strict=True):
-                    leg = bend(start, end, args.diagonal)
-                    bent += leg[1:]
-                    bent_widths += [leg_width] * (len(leg) - 1)
-                points, widths = _merge_straight(bent, bent_widths)
-                if args.chamfer is None or args.chamfer > 0:
-                    size = None if args.chamfer is None else _nm(args.chamfer)
-                    points, widths = chamfer(points, widths, size)
-                for before, corner, after in zip(points, points[1:], points[2:], strict=False):
-                    turn = (corner[0] - before[0]) * (after[0] - corner[0])
-                    turn += (corner[1] - before[1]) * (after[1] - corner[1])
-                    if turn < 0:
-                        sharp.append(corner)
+    items, sharp = [], []
+    for run in runs:
+        points, widths = run["points"], run["widths"]
+        if not args.exact and widths:
+            bent, bent_widths = [points[0]], []
             for (start, end), leg_width in zip(pairwise(points), widths, strict=True):
-                track = Track()
-                track.start, track.end = Vector2.from_xy(*start), Vector2.from_xy(*end)
-                track.layer, track.width, track.net = run["layer"], leg_width, net
-                items.append(track)
-            if run["via"]:
-                items.append(_new_via(points[-1], net, netclass, args.via_size, args.via_drill))
-        if not any(isinstance(item, Track) for item in items):
-            raise CliError("need at least two distinct points")
+                leg = bend(start, end, args.diagonal)
+                bent += leg[1:]
+                bent_widths += [leg_width] * (len(leg) - 1)
+            points, widths = _merge_straight(bent, bent_widths)
+            if args.chamfer is None or args.chamfer > 0:
+                size = None if args.chamfer is None else _nm(args.chamfer)
+                points, widths = chamfer(points, widths, size)
+            for before, corner, after in zip(points, points[1:], points[2:], strict=False):
+                turn = (corner[0] - before[0]) * (after[0] - corner[0])
+                turn += (corner[1] - before[1]) * (after[1] - corner[1])
+                if turn < 0:
+                    sharp.append(corner)
+        for (start, end), leg_width in zip(pairwise(points), widths, strict=True):
+            track = Track()
+            track.start, track.end = Vector2.from_xy(*start), Vector2.from_xy(*end)
+            track.layer, track.width, track.net = run["layer"], leg_width, net
+            items.append(track)
+        if run["via"]:
+            items.append(_new_via(points[-1], net, netclass, args.via_size, args.via_drill))
+    tracks = [item for item in items if isinstance(item, Track)]
+    if not tracks:
+        raise CliError("need at least two distinct points")
 
-        created = board.create_items(items)
-        board.save()
-        created, moved = _settled(board, copper, created, net.name)
-        _emit_copper(args, created)
+    # An end that carries a via of this path is not looked at: the via is what it leads to.
+    ends = []
+    if len(runs[0]["points"]) > 1:
+        ends.append(("starts", runs[0]["points"][0], tracks[0].layer, tracks[0].width))
+    if len(runs[-1]["points"]) > 1 and not runs[-1]["via"]:
+        ends.append(("ends", runs[-1]["points"][-1], tracks[-1].layer, tracks[-1].width))
+    return _Route(net, items, ends, sharp)
 
-        _note_foreign(copper, created, net.name)
-        for remark in moved:
-            note(remark)
-        # An end that carries a via of this path is not looked at: the via is what it leads to.
-        tracks = [item for item in created if isinstance(item, Track)]
-        ends = []
-        if len(runs[0]["points"]) > 1:
-            ends.append(("starts", runs[0]["points"][0], tracks[0]))
-        if len(runs[-1]["points"]) > 1 and not runs[-1]["via"]:
-            ends.append(("ends", runs[-1]["points"][-1], tracks[-1]))
-        for verb, point, track in ends:
-            if not copper.reaches(point, track.layer, net.name, track.width):
-                place = f"{format_mm(Vector2.from_xy(*point))} on {layer_name(track.layer)}"
-                note(f"the track {verb} at {place}, where there is no other {net.name} copper")
-        for corner in sharp:
-            note(f"the track turns back on itself at {format_mm(Vector2.from_xy(*corner))}")
+
+def _cmd_track(args):
+    _make(args, _track_arguments, _plan_track)
+
+
+def _plan_vias(args, routing: _Routing) -> _Route:
+    if (args.array is None) != (args.pitch is None):
+        raise CliError("--array and --pitch go together")
+    offsets = [(0, 0)]
+    if args.array is not None:
+        shape = _ARRAY.fullmatch(args.array)
+        pitch = re.fullmatch(rf"({_NUMBER})(?:,({_NUMBER}))?", args.pitch)
+        if not shape or not pitch:
+            raise CliError("expected --array COLUMNSxROWS and --pitch MM or --pitch DX,DY")
+        columns, rows = int(shape[1]), int(shape[2])
+        step_x, step_y = float(pitch[1]), float(pitch[2] or pitch[1])
+        offsets = [
+            (_nm((column - (columns - 1) / 2) * step_x), _nm((row - (rows - 1) / 2) * step_y))
+            for row in range(rows)
+            for column in range(columns)
+        ]
+    resolved = routing.positions.resolve(args.points)
+    net = routing.net(args.net, resolved)
+    netclass = routing.netclass(net)
+    vias = [
+        _new_via((position.x + dx, position.y + dy), net, netclass, args.size, args.drill)
+        for position, _pad in resolved
+        for dx, dy in offsets
+    ]
+    return _Route(net, vias, [], [])
+
+
+def _cmd_via(args):
+    _make(args, _via_arguments, _plan_vias)
+
+
+class _LineParser(argparse.ArgumentParser):
+    """Reads a line of --from as the command line is read, and reports a mistake in it the way
+    the commands report theirs instead of ending the program."""
+
+    def error(self, message):
+        raise CliError(message)
+
+
+def _route_lines(args, arguments) -> list:
+    """The routes of a routing command as parsed arguments: the one of the command line, or
+    with --from one for each line of the file, read as the arguments of the same command. What
+    the command line gives besides the positions holds for every line that does not say
+    otherwise."""
+    if args.source is None:
+        if not args.points:
+            raise CliError("give the positions, or --from FILE for a file of routes")
+        return [args]
+    if args.points:
+        raise CliError("give the positions on the command line or in the file of --from")
+    text = sys.stdin.read() if args.source == "-" else Path(args.source).read_text()
+    parser = _LineParser(add_help=False, allow_abbrev=False)
+    arguments(parser, "+")
+    lines = []
+    for index, written in enumerate(text.splitlines(), 1):
+        try:
+            tokens = shlex.split(written, comments=True)
+            if tokens:
+                line = parser.parse_args(tokens, argparse.Namespace(**vars(args)))
+                line.line = index
+                lines.append(line)
+        except (ValueError, CliError) as error:
+            raise CliError(f"line {index}: {error}") from None
+    if not lines:
+        raise CliError("--from: there are no routes in the file")
+    return lines
+
+
+def _make(args, arguments, plan) -> None:
+    """Run a routing command: plan its routes one after the other, each one seeing the copper
+    of those before it, then make all of them in one go, save, and say what was made; with
+    --dry-run say what would be made instead. Nothing is made when one of them cannot be
+    planned."""
+    lines = _route_lines(args, arguments)
+    with _board(args) as board:
+        routing = _Routing(board)
+        copper = routing.copper
+        before = [(item.id.value, item.net.name) for item in (*copper.tracks, *copper.vias)]
+        routes = []
+        for line in lines:
+            index = getattr(line, "line", None)
+            try:
+                route = plan(line, routing)
+            except CliError as error:
+                raise CliError(f"line {index}: {error}" if index else str(error)) from None
+            route.line = index
+            copper.add(route.items)
+            routes.append(route)
+
+        def say(route: _Route, text: str) -> None:
+            note(f"line {route.line}: {text}" if route.line else text)
+
+        if args.dry_run:
+            _emit_plan(args, copper, routes)
+        else:
+            created = board.create_items([item for route in routes for item in route.items])
+            board.save()
+            # create_items answers before KiCad has settled the nets, so the nets it returns
+            # can be stale: take the new tracks and vias as the board holds them now.
+            now = _routed(board)
+            made = iter([now.get(item.id.value, item) for item in created])
+            was = []
+            for route in routes:
+                route.items = [next(made) for _ in route.items]
+                was += [(item.id.value, route.net.name) for item in route.items]
+            created = [item for route in routes for item in route.items]
+            copper.made(created)
+            _emit_copper(args, created)
+            for route in routes:
+                for remark in _foreign(copper, route.items, route.net.name):
+                    say(route, remark)
+            for remark in _renetted(was + before, now):
+                note(remark)
+
+        for route in routes:
+            own = {id(item) for item in route.items}
+            for verb, point, layer, width in route.ends:
+                if not copper.reaches(point, layer, route.net.name, width, own):
+                    place = f"{format_mm(Vector2.from_xy(*point))} on {layer_name(layer)}"
+                    say(
+                        route,
+                        f"the track {verb} at {place}, where there is no other "
+                        f"{route.net.name} copper",
+                    )
+            for corner in route.sharp:
+                place = format_mm(Vector2.from_xy(*corner))
+                say(route, f"the track turns back on itself at {place}")
+        if args.dry_run:
+            note("--dry-run: nothing was made")
+
+
+def _emit_plan(args, copper: _Copper, routes: list[_Route]) -> None:
+    """Print the tracks and vias a routing command would make, and for each the copper of
+    another net that comes closest to it, what the command's other routes would make
+    included."""
+    lines = {id(item): route.line for route in routes for item in route.items}
+    rows = []
+    for route in routes:
+        for item in route.items:
+            if isinstance(item, Via):
+                kind, row, shapes = "via", _via_data(item), [via_shape(item)]
+                layers = _via_span(item, copper.layers)
+            else:
+                kind, row, shapes = "track", _track_data(item), track_shapes(item)
+                layers = [item.layer]
+            found = copper.nearest(shapes, layers, route.net.name)
+            nearest = None
+            if found is not None:
+                distance, point, footprint, other = found
+                is_pad, planned = footprint is not None, not other.id.value
+                nearest = {
+                    "kind": "pad" if is_pad else "via" if isinstance(other, Via) else "track",
+                    "id": None if is_pad or planned else other.id.value,
+                    "pad": f"{_reference(footprint)}.{other.number}" if is_pad else None,
+                    "line": lines.get(id(other)),
+                    "net": other.net.name or None,
+                    "distance": mm(distance),
+                    "touching": distance == 0,
+                    "point": {"x": mm(point[0]), "y": mm(point[1])},
+                }
+            rows.append((kind, row | {"id": None, "line": route.line, "nearest": nearest}))
+    data = {
+        "tracks": [row for kind, row in rows if kind == "track"],
+        "vias": [row for kind, row in rows if kind == "via"],
+    }
+
+    def text(kind: str, row: dict) -> str:
+        made = _via_row(row) if kind == "via" else _track_row(row)
+        found = row["nearest"]
+        if found is None:
+            return f"{kind} {made}  no copper of another net on its layers"
+        if found["kind"] == "pad":
+            name = found["pad"]
+        else:
+            name = found["id"][:8] if found["id"] else f"of line {found['line']}"
+        other = f"{found['kind']} {name} ({found['net'] or 'no net'}) at {xy(found['point'])}"
+        gap_words = "touches" if found["touching"] else f"gap {num(found['distance'])} to"
+        return f"{kind} {made}  {gap_words} {other}"
+
+    emit(args, data, lambda _data: [text(kind, row) for kind, row in rows])
 
 
 def _routed(board) -> dict:
@@ -1297,71 +1600,26 @@ def _renetted(was, now: dict) -> list[str]:
     ]
 
 
-def _settled(board, copper: _Copper, created, net_name: str) -> tuple[list, list[str]]:
-    """The new tracks and vias as the board holds them, and the remarks of `_renetted` for them
-    and for the copper that was there. ``create_items`` answers before KiCad has settled the
-    nets, so the nets it returns can be stale."""
-    now = _routed(board)
-    was = [(item.id.value, net_name) for item in created]
-    was += [(item.id.value, item.net.name) for item in (*copper.tracks, *copper.vias)]
-    return [now.get(item.id.value, item) for item in created], _renetted(was, now)
-
-
 def _net_words(name: str) -> str:
     return f"net {name}" if name else "no net"
 
 
-def _note_foreign(copper: _Copper, created, net_name: str) -> None:
-    """Say which copper of other nets the new tracks and vias lie on."""
-    seen = set()
+def _foreign(copper: _Copper, created, net_name: str) -> list[str]:
+    """Remarks on the copper of other nets that the new tracks and vias of one path lie on."""
+    remarks, seen, own = [], set(), {id(item) for item in created}
     for item in created:
         if isinstance(item, Via):
             kind, place = "via", _xy(item.position)
-            others = copper.foreign(place, place, item.diameter, None, net_name)
+            others = copper.foreign(place, place, item.diameter, None, net_name, own)
         else:
             kind = "track"
             ends = _xy(item.start), _xy(item.end)
-            others = copper.foreign(*ends, item.width, item.layer, net_name)
+            others = copper.foreign(*ends, item.width, item.layer, net_name, own)
         for other in others:
             if other not in seen:
                 seen.add(other)
-                note(f"{kind} {short_id(item)} overlaps {other}")
-
-
-def _cmd_via(args):
-    if (args.array is None) != (args.pitch is None):
-        raise CliError("--array and --pitch go together")
-    offsets = [(0, 0)]
-    if args.array is not None:
-        shape = _ARRAY.fullmatch(args.array)
-        pitch = re.fullmatch(rf"({_NUMBER})(?:,({_NUMBER}))?", args.pitch)
-        if not shape or not pitch:
-            raise CliError("expected --array COLUMNSxROWS and --pitch MM or --pitch DX,DY")
-        columns, rows = int(shape[1]), int(shape[2])
-        step_x, step_y = float(pitch[1]), float(pitch[2] or pitch[1])
-        offsets = [
-            (_nm((column - (columns - 1) / 2) * step_x), _nm((row - (rows - 1) / 2) * step_y))
-            for row in range(rows)
-            for column in range(columns)
-        ]
-    with _board(args) as board:
-        positions = _Positions(board)
-        resolved = positions.resolve(args.points)
-        copper = _Copper(board, positions.footprints())
-        net = _pick_net(board, copper, args.net, resolved)
-        netclass = _netclass(board, net)
-        vias = [
-            _new_via((position.x + dx, position.y + dy), net, netclass, args.size, args.drill)
-            for position, _pad in resolved
-            for dx, dy in offsets
-        ]
-        created = board.create_items(vias)
-        board.save()
-        created, moved = _settled(board, copper, created, net.name)
-        _emit_copper(args, created)
-        _note_foreign(copper, created, net.name)
-        for remark in moved:
-            note(remark)
+                remarks.append(f"{kind} {short_id(item)} overlaps {other}")
+    return remarks
 
 
 def _area_arguments(args, *, with_net: bool) -> tuple[str | None, list[str]]:
@@ -1631,68 +1889,98 @@ def _cmd_text(args):
         if args.rot and set_text_angles(board, {created.id.value: args.rot}):
             created = board.get_items_by_id(created.id)[0]
         board.save()
-        emit(args, {"texts": [_text_data(created)]}, _track_and_text_lines)
+        emit(args, {"texts": [_text_data(created)]}, _edited_lines)
 
 
-def _track_and_text_lines(data: dict) -> list[str]:
-    tracks = [f"track {_track_row(track)}" for track in data.get("tracks", [])]
-    return tracks + [f"text {_text_row(text)}" for text in data["texts"]]
+def _edited_lines(data: dict) -> list[str]:
+    """The tracks, vias and texts a command made or changed, whichever of them the data has."""
+    rows = (
+        ("tracks", "track", _track_row),
+        ("vias", "via", _via_row),
+        ("texts", "text", _text_row),
+    )
+    return [f"{kind} {row(item)}" for key, kind, row in rows for item in data.get(key, [])]
 
 
 def _cmd_edit(args):
-    for_tracks = args.width is not None
-    for_text = any(v is not None for v in (args.at, args.text, args.size, args.rot))
-    if not (for_tracks or for_text):
+    # What the options given apply to, and how to say what a kind takes.
+    options = {
+        "track": (args.width is not None, "--width"),
+        "via": (args.via_size is not None or args.via_drill is not None, "--via-size/--via-drill"),
+        "text": (
+            any(v is not None for v in (args.at, args.text, args.size, args.rot)),
+            "--at/--text/--size/--rot",
+        ),
+    }
+    if not any(given for given, _ in options.values()):
         raise CliError(
-            "nothing to do: give --width for tracks, or --at/--text/--size/--rot for text"
+            "nothing to do: give "
+            + ", ".join(f"{names} for a {kind}" for kind, (_, names) in options.items())
         )
     with _board(args) as board:
-        tracks, texts = board.get_tracks(), board.get_text()
-        chosen = []
+        items = (
+            [("track", item) for item in board.get_tracks()]
+            + [("via", item) for item in board.get_vias()]
+            + [("text", item) for item in board.get_text()]
+        )
+        chosen = {}
         for target in args.targets:
-            matches = [item for item in [*tracks, *texts] if item.id.value.startswith(target)]
+            matches = [(kind, item) for kind, item in items if item.id.value.startswith(target)]
             if len(matches) != 1:
                 problem = (
-                    "matches several objects" if matches else "is not the ID of a track or text"
+                    "matches several objects"
+                    if matches
+                    else "is not the ID of a track, via or text"
                 )
                 raise CliError(f"{target} {problem}")
-            chosen.append(matches[0])
+            kind, item = matches[0]
+            if not options[kind][0]:
+                raise CliError(f"{short_id(item)} is a {kind}, which takes {options[kind][1]}")
+            chosen[item.id.value] = matches[0]
         if args.net is not None:
             net_name = _find_net(board, args.net).name
-            chosen += [track for track in tracks if track.net.name == net_name]
+            for kind, item in items:
+                if kind != "text" and options[kind][0] and item.net.name == net_name:
+                    chosen[item.id.value] = (kind, item)
         if not chosen:
-            raise CliError("nothing selected: give IDs, or --net for all tracks of a net")
+            raise CliError(
+                "nothing selected: give IDs, or --net for the tracks (--width) and the vias "
+                "(--via-size, --via-drill) of a net"
+            )
 
         # An update through the API loses the angle of a text; see set_text_angles.
-        angles = text_angles(board, [item.id.value for item in chosen]) if for_text else {}
-        for item in chosen:
-            is_text = any(item is text for text in texts)
-            if (is_text and for_tracks) or (not is_text and for_text):
-                kind, option = ("text", "--width") if is_text else ("a track", "the text options")
-                raise CliError(f"{short_id(item)} is {kind}; {option} do not apply to it")
-            if not is_text:
+        texts = [key for key, (kind, _item) in chosen.items() if kind == "text"]
+        angles = text_angles(board, texts) if texts else {}
+        for kind, item in chosen.values():
+            if kind == "track":
                 item.width = _nm(args.width)
-                continue
-            if args.at is not None:
-                item.position = _point(args.at)
-            if args.text is not None:
-                item.value = args.text
-            if args.size is not None:
-                item.attributes.size = Vector2.from_xy(_nm(args.size), _nm(args.size))
-                item.attributes.stroke_width = _nm(args.size * 0.15)
-            if args.rot is not None:
-                angles[item.id.value] = args.rot
-            # What the API holds for the angle can be stale; the saved one is the real one.
-            item.attributes.angle = angles.get(item.id.value, 0.0)
-        updated = board.update_items(chosen)
+            elif kind == "via":
+                if args.via_size is not None:
+                    item.diameter = _nm(args.via_size)
+                if args.via_drill is not None:
+                    item.drill_diameter = _nm(args.via_drill)
+            else:
+                if args.at is not None:
+                    item.position = _point(args.at)
+                if args.text is not None:
+                    item.value = args.text
+                if args.size is not None:
+                    item.attributes.size = Vector2.from_xy(_nm(args.size), _nm(args.size))
+                    item.attributes.stroke_width = _nm(args.size * 0.15)
+                if args.rot is not None:
+                    angles[item.id.value] = args.rot
+                # What the API holds for the angle can be stale; the saved one is the real one.
+                item.attributes.angle = angles.get(item.id.value, 0.0)
+        updated = board.update_items([item for _kind, item in chosen.values()])
         if angles and set_text_angles(board, angles):
             updated = board.get_items_by_id([item.id for item in updated])
         board.save()
         data = {
-            "tracks": [_track_data(x) for x in updated if not isinstance(x, BoardText)],
+            "tracks": [_track_data(x) for x in updated if isinstance(x, (Track, ArcTrack))],
+            "vias": [_via_data(x) for x in updated if isinstance(x, Via)],
             "texts": [_text_data(x) for x in updated if isinstance(x, BoardText)],
         }
-        emit(args, data, _track_and_text_lines)
+        emit(args, data, _edited_lines)
 
 
 def _cmd_field(args):
@@ -2151,25 +2439,109 @@ def _cmd_netclass(args):
     _cmd_rules(args)
 
 
+def _on_layers(board, going: list) -> dict:
+    """What the board has on these copper layers, as 'pcb show' words it, by what KiCad does
+    with it when the layers go: it deletes what is on no other layer, and takes the layers off
+    the zones and keepouts that are on layers that stay as well. A via goes when it starts or
+    ends on one of the layers, which a through via never does. What belongs to a footprint is
+    not touched."""
+
+    def areas(zones, *, everywhere: bool) -> list[dict]:
+        return [
+            _keepout_data(zone) if zone.is_rule_area() else _zone_data(zone)
+            for zone in zones
+            if any(layer in going for layer in zone.layers)
+            and all(layer in going for layer in zone.layers) == everywhere
+        ]
+
+    zones = board.get_zones()
+    copper = [zone for zone in zones if not zone.is_rule_area()]
+    keepouts = [zone for zone in zones if zone.is_rule_area()]
+    return {
+        "layers": [layer_name(layer) for layer in going],
+        "deleted": {
+            "tracks": [_track_data(t) for t in board.get_tracks() if t.layer in going],
+            "vias": [
+                _via_data(via)
+                for via in board.get_vias()
+                if via.type != ViaType.VT_THROUGH and any(x in going for x in via.padstack.layers)
+            ],
+            "zones": areas(copper, everywhere=True),
+            "keepouts": areas(keepouts, everywhere=True),
+            "shapes": [_shape_data(s) for s in board.get_shapes() if s.layer in going],
+            "texts": [_text_data(t) for t in board.get_text() if t.layer in going],
+        },
+        "narrowed": {
+            "zones": areas(copper, everywhere=False),
+            "keepouts": areas(keepouts, everywhere=False),
+        },
+    }
+
+
 def _cmd_layers(args):
     with _board(args) as board:
+        found, refused = None, False
         if args.count is not None:
             if args.count < 2 or args.count % 2:
                 raise CliError("the number of copper layers must be even and at least 2")
-            changed = args.count != board.get_copper_layer_count()
-            keep = [x for x in board.get_enabled_layers() if not is_copper_layer(x)]
-            board.set_enabled_layers(args.count, keep)
-            board.save()
-            if changed and reset_stackup(board):
-                note(
-                    f"the stackup is back to KiCad's default for {args.count} layers; "
-                    "set it again with 'pcb stackup'"
-                )
+            before = _copper_layers(board)
+            # The inner layers go from the back: In1.Cu is the last one to leave.
+            going = before[1:-1][args.count - 2 :]
+            if going:
+                found = _on_layers(board, going)
+                if not any([*found["deleted"].values(), *found["narrowed"].values()]):
+                    found = None
+            refused = found is not None and not args.drop
+            if not refused:
+                keep = [x for x in board.get_enabled_layers() if not is_copper_layer(x)]
+                board.set_enabled_layers(args.count, keep)
+                board.save()
+                if args.count != len(before) and reset_stackup(board):
+                    note(
+                        f"the stackup is back to KiCad's default for {args.count} layers; "
+                        "set it again with 'pcb stackup'"
+                    )
+                if found is not None and board.get_zones():
+                    # A zone that lost a layer comes out unfilled, and a keepout that went
+                    # leaves the fills around it stale.
+                    refill_zones(board)
+                    board.save()
         copper = [layer_name(x) for x in board.get_enabled_layers() if is_copper_layer(x)]
-    emit(
-        args,
-        {"copper_layers": copper},
-        lambda data: [f"copper layers: {' '.join(data['copper_layers'])}"],
+    emit(args, {"copper_layers": copper, "on_removed_layers": found}, _layers_lines)
+    if refused:
+        raise CliError(
+            f"{' '.join(found['layers'])} hold what is listed, so nothing was changed: move or "
+            "remove it, or pass --drop to delete it with the layers"
+        )
+
+
+def _layers_lines(data: dict) -> list[str]:
+    lines = [f"copper layers: {' '.join(data['copper_layers'])}"]
+    found = data["on_removed_layers"]
+    if found is None:
+        return lines
+    layers = " ".join(found["layers"])
+    rows = {
+        "tracks": _track_row,
+        "vias": _via_row,
+        "zones": _zone_row,
+        "keepouts": _keepout_row,
+        "shapes": lambda shape: _shape_row(shape, layer=True),
+        "texts": _text_row,
+    }
+    titles = {
+        "deleted": f"only on {layers}, deleted with them",
+        "narrowed": f"on {layers} and on layers that stay, where they remain",
+    }
+    return lines + section_lines(
+        {
+            title: [
+                f"{kind.removesuffix('s')} {row(item)}"
+                for kind, row in rows.items()
+                for item in found[group].get(kind, [])
+            ]
+            for group, title in titles.items()
+        }
     )
 
 
@@ -2238,6 +2610,27 @@ def _cmd_stackup(args):
                     if value < 0 or (key == "thickness" and value == 0):
                         raise CliError(f"bad value in {token!r}")
                 changes.setdefault(row["file_name"], {})[key] = value
+        if args.board_thickness is not None:
+            dielectrics = [row for row in layers if row["material"] is not None]
+            if len(dielectrics) != 1 or dielectrics[0]["sublayers"] > 1:
+                raise CliError(
+                    "--board-thickness is for a board with a single dielectric, which takes up "
+                    f"what the other layers leave; this one has {len(dielectrics)}, so give "
+                    "their thicknesses: D1=MM D2=MM ..."
+                )
+            core = dielectrics[0]
+            if "thickness" in changes.get(core["file_name"], {}):
+                raise CliError(f"--board-thickness sets {core['name']}; leave one of the two out")
+            others = sum(
+                changes.get(row["file_name"], {}).get("thickness", row["thickness"])
+                for row in layers
+                if row is not core
+            )
+            if args.board_thickness <= others:
+                raise CliError(f"the copper and the solder mask alone are {others:g} thick")
+            changes.setdefault(core["file_name"], {})["thickness"] = round(
+                args.board_thickness - others, 6
+            )
         if changes:
             set_stackup(board, changes)
             layers = _stackup_data(board)
@@ -2301,6 +2694,78 @@ def _render_lines(data: dict) -> list[str]:
 # Arguments
 
 
+def _track_arguments(p, positions: str) -> None:
+    """What one route of 'pcb track' takes, on the command line or on a line of --from."""
+    p.add_argument(
+        "points",
+        nargs=positions,
+        metavar="STEP",
+        help="a position: X,Y, REF.PAD, or relative to the one before: @DX,DY, x=X, y=Y. "
+        "'via' drops a via at the position before it and goes on on the other side, 'via:LAYER' "
+        "on that layer. 'w=MM' changes the track width from there on",
+    )
+    p.add_argument("--layer", help="layer to start on; defaults to the first pad's side, else F.Cu")
+    p.add_argument("--width", type=float, help="defaults to the net class track width")
+    p.add_argument("--net", help="defaults to the net of the pads or copper the track touches")
+    p.add_argument("--via-size", type=float, help="defaults to the net class via diameter")
+    p.add_argument("--via-drill", type=float, help="defaults to the net class via drill")
+    p.add_argument(
+        "--diagonal",
+        choices=DIAGONAL_PLACES,
+        default="middle",
+        help="where the 45 degree part of a bend goes: in the middle (default), with a straight "
+        "part at either end, or right at the start or the end",
+    )
+    p.add_argument(
+        "--chamfer",
+        type=float,
+        metavar="MM",
+        help="how far from a square corner the 45 degree cut starts; defaults to 3 track "
+        "widths, never more than half of either side; 0 leaves square corners",
+    )
+    p.add_argument(
+        "--exact",
+        action="store_true",
+        help="draw straight from position to position, with no bends and no cut corners",
+    )
+
+
+def _via_arguments(p, positions: str) -> None:
+    """What one line of 'pcb via' takes, on the command line or in the file of --from."""
+    p.add_argument("points", nargs=positions, metavar="POSITION")
+    p.add_argument("--net", help="defaults to the net of the pad or copper under the first via")
+    p.add_argument("--size", type=float, help="defaults to the net class via diameter")
+    p.add_argument("--drill", type=float, help="defaults to the net class via drill")
+    p.add_argument(
+        "--array",
+        metavar="COLUMNSxROWS",
+        help="place a grid of vias centred on each position; needs --pitch",
+    )
+    p.add_argument("--pitch", metavar="MM|DX,DY", help="spacing of the grid")
+
+
+def _batch_arguments(p) -> None:
+    """What 'pcb track' and 'pcb via' take for the command as a whole."""
+    p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="make nothing: print what the command would make, with no IDs, and after each "
+        "track and via the pad, track or via of another net that comes closest to it on its "
+        "layers, the gap between the two and where it is. What the other lines of --from "
+        "would make counts as well; zone fills do not, since a refill makes way",
+    )
+    p.add_argument(
+        "--from",
+        dest="source",
+        metavar="FILE",
+        help="take the positions from FILE (- for standard input) instead: one line for what "
+        "one command would make, written as the arguments of this command, options included; "
+        "# starts a comment. The options given here hold for every line that does not set "
+        "them. Everything is made in one go and saved once, and a line can start on the "
+        "copper of a line before it. A mistake in any line stops the command with nothing made",
+    )
+
+
 def register(subparsers, common) -> None:
     """Add the ``pcb`` command group to the top-level parser."""
     summary = "board commands: sync from the schematic, place, route, pour, check, render"
@@ -2332,10 +2797,21 @@ def register(subparsers, common) -> None:
     p.add_argument("-v", "--verbose", action="store_true", help="print KiCad's full change report")
 
     p = command(
-        "show", _cmd_show, "list what is on the board; with references, show their pads and sizes"
+        "show",
+        _cmd_show,
+        "list what is on the board; with references, show their pads and sizes. A pad's size "
+        "is WIDTHxHEIGHT along X and Y as it lies on the board; 'rotN' after it (angle in the "
+        "JSON form) says the pad is turned N degrees counter-clockwise out of that, between -45 "
+        "and 45, which only a pad that is not square with the axes has",
     )
     p.add_argument("references", nargs="*", metavar="REF")
     p.add_argument("--net", help="show only the pads, tracks, vias and zones of this net")
+    p.add_argument(
+        "--pads",
+        action="store_true",
+        help="in the listing of the whole board, show every footprint as with its reference: "
+        "with reference text and pads",
+    )
 
     p = command("move", _cmd_move, "place a footprint: position, rotation and board side")
     p.add_argument("reference", metavar="REF")
@@ -2369,56 +2845,20 @@ def register(subparsers, common) -> None:
         _cmd_track,
         "route one connection through the given positions. Every segment comes out horizontal, "
         "vertical or at 45 degrees: a bend is put between two positions that are not in line, "
-        "and a square corner is cut at 45 degrees. The segments made are printed",
+        "and a square corner is cut at 45 degrees. The segments made are printed. --from "
+        "routes many connections in one go",
     )
-    p.add_argument(
-        "points",
-        nargs="+",
-        metavar="STEP",
-        help="a position: X,Y, REF.PAD, or relative to the one before: @DX,DY, x=X, y=Y. "
-        "'via' drops a via at the position before it and goes on on the other side, 'via:LAYER' "
-        "on that layer. 'w=MM' changes the track width from there on",
-    )
-    p.add_argument("--layer", help="layer to start on; defaults to the first pad's side, else F.Cu")
-    p.add_argument("--width", type=float, help="defaults to the net class track width")
-    p.add_argument("--net", help="defaults to the net of the pads or copper the track touches")
-    p.add_argument("--via-size", type=float, help="defaults to the net class via diameter")
-    p.add_argument("--via-drill", type=float, help="defaults to the net class via drill")
-    p.add_argument(
-        "--diagonal",
-        choices=DIAGONAL_PLACES,
-        default="middle",
-        help="where the 45 degree part of a bend goes: in the middle (default), with a straight "
-        "part at either end, or right at the start or the end",
-    )
-    p.add_argument(
-        "--chamfer",
-        type=float,
-        metavar="MM",
-        help="how far from a square corner the 45 degree cut starts; defaults to 3 track "
-        "widths, never more than half of either side; 0 leaves square corners",
-    )
-    p.add_argument(
-        "--exact",
-        action="store_true",
-        help="draw straight from position to position, with no bends and no cut corners",
-    )
+    _track_arguments(p, "*")
+    _batch_arguments(p)
 
     p = command(
         "via",
         _cmd_via,
-        "place through vias, for example to stitch zones together or under a thermal pad",
+        "place through vias, for example to stitch zones together or under a thermal pad; "
+        "with --from, the vias of many such commands in one go",
     )
-    p.add_argument("points", nargs="+", metavar="POSITION")
-    p.add_argument("--net", help="defaults to the net of the pad or copper under the first via")
-    p.add_argument("--size", type=float, help="defaults to the net class via diameter")
-    p.add_argument("--drill", type=float, help="defaults to the net class via drill")
-    p.add_argument(
-        "--array",
-        metavar="COLUMNSxROWS",
-        help="place a grid of vias centred on each position; needs --pitch",
-    )
-    p.add_argument("--pitch", metavar="MM|DX,DY", help="spacing of the grid")
+    _via_arguments(p, "*")
+    _batch_arguments(p)
 
     corners_help = "two opposite corners of a rectangle, or the corners of a polygon in order"
     p = command(
@@ -2517,11 +2957,19 @@ def register(subparsers, common) -> None:
     p = command(
         "edit",
         _cmd_edit,
-        "change the width of existing tracks, or move, reword, resize or turn a text",
+        "change the width of existing tracks and the size of existing vias, or move, reword, "
+        "resize or turn a text. Each option applies to the objects of its kind among the ones "
+        "selected",
     )
     p.add_argument("targets", nargs="*", metavar="ID")
-    p.add_argument("--net", help="also select every track of this net")
+    p.add_argument(
+        "--net",
+        help="also select the tracks (with --width) and the vias (with --via-size or "
+        "--via-drill) of this net",
+    )
     p.add_argument("--width", type=float, help="new track width")
+    p.add_argument("--via-size", type=float, help="new via diameter")
+    p.add_argument("--via-drill", type=float, help="new via drill")
     p.add_argument("--at", metavar="X,Y", help="new text position")
     p.add_argument("--text", help="new text")
     p.add_argument("--size", type=float, help="new text height")
@@ -2583,7 +3031,10 @@ def register(subparsers, common) -> None:
         "rules, or set constraints. The constraints are the limits of the manufacturing "
         "process: DRC reports whatever falls below them, whatever the net class. A custom "
         "rule takes the place of a constraint for the objects it picks out, so it can loosen "
-        "one as well. They are kept in the project file, the solder mask ones in the board",
+        "one as well. They are kept in the project file, the solder mask ones in the board. "
+        "What else is shown is set elsewhere: the layer count with 'pcb layers', the sizes of "
+        "a net class with 'pcb netclass', custom rules with 'pcb rule'; the board thickness "
+        "with 'pcb stackup'",
     )
     for key, (_, _, meaning) in _BOARD_CONSTRAINTS.items():
         p.add_argument("--" + key.replace("_", "-"), type=float, metavar="MM", help=meaning)
@@ -2642,8 +3093,18 @@ def register(subparsers, common) -> None:
         "--remove", action="store_true", help="delete the class and all assignments to it"
     )
 
-    p = command("layers", _cmd_layers, "show the copper layers, or set how many there are")
+    p = command(
+        "layers",
+        _cmd_layers,
+        "show the copper layers, or set how many there are. Inner layers leave from the back "
+        "(In1.Cu last). KiCad deletes what is only on a layer that goes: tracks, zones, "
+        "keepouts, drawings, text, and blind or buried vias that end there. When there is any, "
+        "the command lists it and changes nothing unless --drop is given",
+    )
     p.add_argument("count", nargs="?", type=int)
+    p.add_argument(
+        "--drop", action="store_true", help="delete what is on the layers that go with them"
+    )
 
     p = command(
         "stackup",
@@ -2656,6 +3117,13 @@ def register(subparsers, common) -> None:
         nargs="*",
         metavar="LAYER=MM",
         help="a new thickness for a layer, by the name this command prints: F.Cu=0.035 D1=0.2",
+    )
+    p.add_argument(
+        "--board-thickness",
+        type=float,
+        metavar="MM",
+        help="the thickness of the whole board, for one with a single dielectric (two copper "
+        "layers): the dielectric becomes what the copper and the solder mask leave of it",
     )
     p.add_argument("--type", nargs="+", metavar="LAYER=core|prepreg", help="of a dielectric")
     p.add_argument(
