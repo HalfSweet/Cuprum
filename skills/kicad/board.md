@@ -31,6 +31,7 @@
     pcb layers [COUNT]
     pcb stackup [LAYER=MM...] [--type|--epsilon-r|--loss-tangent LAYER=VALUE...]
     pcb drc [--no-parity]
+    pcb ratsnest [REF...]
     pcb render [--layers L,L,...] [--area X,Y X,Y] [--dpi N] [--out DIR]
 
 ## How the board works
@@ -52,8 +53,8 @@
   sharp. A rounded polygon is drawn as lines and arcs, each arc by its start, middle and end.
   New footprints pile up near the page origin; `pcb move` places one and prints its courtyard and,
   with `--pads`, its pads. `pcb add` places one that has no symbol (a mounting hole).
-- `pcb show` lists footprints, outline, tracks, vias, zones, keepouts (also those that are part
-  of a footprint, which move with it) and text with their IDs;
+- `pcb show` lists footprints, outline, drawings on other layers (`shapes`), tracks, vias, zones,
+  keepouts (also those that are part of a footprint, which move with it) and text with their IDs;
   `pcb show REF` a footprint's courtyard (the box other parts must stay out of), reference text and
   each pad's net, centre, size and kind, and the layer of a pad that is not on the front;
   `pcb show --net NET` one net's pads and copper.
@@ -119,8 +120,8 @@
 - Place the main ICs next, then each one's supporting parts right beside the pins they serve:
   decoupling capacitors closest to the supply pins, a crystal next to its two pins.
 - Keep the parts of one function together and let the board follow the signal flow of the schematic.
-  Rotate parts so that connected pads face each other; `pcb drc` lists the open connections, and
-  fewer long or crossing ones means an easier board.
+  Rotate parts so that connected pads face each other; `pcb ratsnest` lists the open connections
+  with their lengths, longest first, and fewer long or crossing ones means an easier board.
 - Leave room between parts for tracks and vias: courtyards must not overlap, and `pcb show REF`
   tells how large each one is. Keep copper off the board edge by the edge clearance of `pcb rules`.
 - Once parts are placed, move reference texts that sit on pads or under other parts.

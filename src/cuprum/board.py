@@ -162,6 +162,8 @@ class DrcViolation:
     items: tuple[str, ...]
     """The objects involved: pads as ``"R1.2"``, footprints by reference, anything else by ID."""
     excluded: bool
+    ids: tuple[str, ...] = ()
+    """The IDs of those objects, in the same order."""
 
     def __str__(self) -> str:
         layer = f" {self.layer}" if self.layer else ""
@@ -203,6 +205,7 @@ def run_drc(
             layer=layer_name(marker.layer),
             items=tuple(names.get(item.value, item.value) for item in marker.items),
             excluded=marker.excluded,
+            ids=tuple(item.value for item in marker.items),
         )
         for marker in result.violations
     ]

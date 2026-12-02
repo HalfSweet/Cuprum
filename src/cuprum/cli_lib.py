@@ -7,7 +7,7 @@ import re
 from contextlib import contextmanager
 from pathlib import Path
 
-from kipy.errors import ApiError
+from kipy.errors import ApiError, LibraryCommandError
 from kipy.proto.board.board_types_pb2 import BoardLayer, PadType
 from kipy.proto.common.types import LibraryTableScope, LibraryType
 from kipy.util.board_layer import is_copper_layer
@@ -44,11 +44,12 @@ from cuprum.library import (
     write_footprint,
     write_symbol,
 )
-from cuprum.session import EditorNotOpen, connect, stop
+from cuprum.session import EditorNotOpen, connect, in_memory, stop
 
 _PASTE = re.compile(r"paste=([1-9]\d*)x([1-9]\d*)(?:/(\d+(?:\.\d+)?))?")
 _PASTE_PERCENT = 65
 _TABLES = {LibraryType.LT_SYMBOL: "sym-lib-table", LibraryType.LT_FOOTPRINT: "fp-lib-table"}
+_KINDS = {"symbols": LibraryType.LT_SYMBOL, "footprints": LibraryType.LT_FOOTPRINT}
 
 
 def _project(args):
@@ -64,6 +65,19 @@ def _known(project, kind) -> bool:
     return in_library_table(project, _TABLES[kind])
 
 
+def _connect(schematic, kind):
+    """Connect for the project's library of this kind. Library requests go to the KiCad the
+    schematic is in; a running KiCad with only its PCB editor open is reached through the
+    board, and answers them for footprints."""
+    try:
+        return connect(schematic, libraries_only=True)
+    except EditorNotOpen:
+        board = schematic.with_suffix(".kicad_pcb")
+        if kind != LibraryType.LT_FOOTPRINT or not board.exists():
+            raise
+        return connect(board, libraries_only=True)
+
+
 def _refreshed(schematic, project, kind, known: bool):
     """A connection to a KiCad that has read the project's library again after it changed.
 
@@ -72,7 +86,7 @@ def _refreshed(schematic, project, kind, known: bool):
     started again for that, and also when the reload fails.
     """
     if known:
-        kicad = connect(schematic, libraries_only=True)
+        kicad = _connect(schematic, kind)
         try:
             kicad.reload_library(kind, LibraryTableScope.LTS_PROJECT, [library_name(project)])
             kicad.wait_for_libraries(kind, interval_ms=50, scope=LibraryTableScope.LTS_PROJECT)
@@ -80,7 +94,7 @@ def _refreshed(schematic, project, kind, known: bool):
         except ApiError:
             kicad.close()
     stop(schematic)
-    return connect(schematic, libraries_only=True)
+    return _connect(schematic, kind)
 
 
 @contextmanager
@@ -435,6 +449,54 @@ def _cmd_list(args):
     emit(args, data, section_lines)
 
 
+def _cmd_reload(args):
+    schematic, project = _project(args)
+    nickname = library_name(project)
+    data = {"library": nickname, "symbols": None, "footprints": None}
+    for title, kind in _KINDS.items():
+        if getattr(args, title) or not (args.symbols or args.footprints):
+            data[title] = "not loaded" if _known(project, kind) else "no library"
+    # A KiCad that starts later reads the files as they are then. Of those that run, the one
+    # with the schematic places the symbols and the one with the board the footprints; they
+    # are one KiCad or two.
+    for document in (schematic, schematic.with_suffix(".kicad_pcb")):
+        kicad = in_memory(document)
+        if kicad is None:
+            continue
+        with kicad:
+            for title, kind in _KINDS.items():
+                if data[title] in (None, "no library"):
+                    continue
+                try:
+                    kicad.reload_library(kind, LibraryTableScope.LTS_PROJECT, [nickname])
+                    kicad.wait_for_libraries(
+                        kind, interval_ms=50, scope=LibraryTableScope.LTS_PROJECT
+                    )
+                except LibraryCommandError:
+                    raise CliError(
+                        f"KiCad has not read the library table since {nickname} was added to "
+                        "it: open the project again there, or run 'cuprum stop' when it is "
+                        "the background server"
+                    ) from None
+                except ApiError:
+                    continue  # this KiCad keeps no libraries of the kind
+                data[title] = "reloaded"
+    emit(args, data, _reload_lines)
+
+
+def _reload_lines(data: dict) -> list[str]:
+    said = {
+        "reloaded": "reloaded",
+        "not loaded": "not loaded in a running KiCad",
+        "no library": "the project has none",
+    }
+    return [
+        f"{data['library']} {title}: {said[data[title]]}"
+        for title in _KINDS
+        if data[title] is not None
+    ]
+
+
 def _cmd_fp(args):
     schematic = resolve_schematic(args.file, required=False)
     project = schematic if schematic is not None and schematic.exists() else None
@@ -576,3 +638,14 @@ def register(subparsers, common) -> None:
         metavar="PATH",
         help="a .kicad_sym file, a .pretty folder, or a folder that holds such libraries",
     )
+
+    p = command(
+        "reload",
+        _cmd_reload,
+        "have the running KiCad read the project's library again, after something other than "
+        "these commands changed its files, and wait until it has. The KiCad that has the "
+        "schematic open and the one that has the board open are both asked",
+    )
+    kinds = p.add_mutually_exclusive_group()
+    kinds.add_argument("--symbols", action="store_true", help="only the symbols")
+    kinds.add_argument("--footprints", action="store_true", help="only the footprints")

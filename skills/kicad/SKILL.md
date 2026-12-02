@@ -53,6 +53,7 @@ changes the files.
         [--description TEXT] [--silk]
     lib import PATH [NAME] [--footprint LIB:NAME]
     lib list [PATH]
+    lib reload [--symbols | --footprints]
     add LIB:SYMBOL POSITION [--ref REF] [--rot 0|90|180|270] [--mirror x|y] [--unit N]
         [--value V] [--footprint LIB:NAME] [--field NAME=VALUE]
     set REF [--value V] [--footprint LIB:NAME] [--ref NEW] [--at X,Y] [--rot ...]
@@ -172,6 +173,8 @@ these commands in a project restarts the background server, which takes a few se
   already placed keeps its old copy: delete and place the symbol again (`rm`, `add --ref` with
   the same reference), or delete the footprint and sync. `pcb sync --by-reference` lets a symbol
   that was placed again keep its footprint and the footprint's position.
+- After anything else has rewritten the project library's files, run `lib reload`: a running
+  KiCad otherwise goes on placing the footprint it had loaded.
 
 ### Hierarchical sheets
 
