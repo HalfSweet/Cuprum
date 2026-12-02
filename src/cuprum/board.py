@@ -23,7 +23,7 @@ from kipy.proto.common.types import RuleSeverity
 from kipy.util.board_layer import is_copper_layer
 
 from cuprum.export import export_netlist
-from cuprum.session import connect
+from cuprum.session import connect, in_memory
 from cuprum.tasks import run_task
 
 _AT = re.compile(r"\(at (-?[\d.]+) (-?[\d.]+)(?: (-?[\d.]+))?\)")
@@ -62,6 +62,9 @@ def sync_board(
     placed again counts as a new one. ``by_reference`` matches by reference instead, which lets
     such a symbol keep its footprint and the footprint's place on the board.
 
+    The schematic is read from its file, once the KiCad that has it open, if any, has saved its
+    unsaved changes. A GUI therefore only needs the board open, not the schematic.
+
     Returns kicad-python's ``ImportNetlistResult`` and what happened to the footprints:
     ``{"added": [reference, ...], "removed": [...], "changed": [{"reference": ..., "changes":
     [{"property": "value", "pad": None, "before": ..., "after": ...}, ...]}, ...]}``. The net of
@@ -71,9 +74,15 @@ def sync_board(
     board_path = schematic_path.with_suffix(".kicad_pcb")
     with tempfile.TemporaryDirectory() as directory:
         netlist_path = Path(directory) / "netlist.net"
-        with connect(schematic_path) as kicad:
-            # The netlist is exported from the file on disk; see cuprum.export.
-            kicad.get_schematic().save()
+        # The netlist is exported from the file on disk (see cuprum.export), so a KiCad that
+        # holds unsaved changes to the schematic saves them first. A copy without changes is
+        # not saved: it would undo what anything else has done to the file since KiCad read it.
+        holder = in_memory(schematic_path)
+        if holder is not None:
+            with holder:
+                schematic = holder.get_schematic()
+                if schematic.is_document_modified():
+                    schematic.save()
         export_netlist(schematic_path, netlist_path)
         with connect(board_path) as kicad:
             board = kicad.get_board()

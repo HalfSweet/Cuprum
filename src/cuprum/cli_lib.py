@@ -72,7 +72,7 @@ def _refreshed(schematic, project, kind, known: bool):
     started again for that, and also when the reload fails.
     """
     if known:
-        kicad = connect(schematic)
+        kicad = connect(schematic, libraries_only=True)
         try:
             kicad.reload_library(kind, LibraryTableScope.LTS_PROJECT, [library_name(project)])
             kicad.wait_for_libraries(kind, interval_ms=50, scope=LibraryTableScope.LTS_PROJECT)
@@ -80,7 +80,7 @@ def _refreshed(schematic, project, kind, known: bool):
         except ApiError:
             kicad.close()
     stop(schematic)
-    return connect(schematic)
+    return connect(schematic, libraries_only=True)
 
 
 @contextmanager
@@ -422,7 +422,7 @@ def _cmd_list(args):
     schematic, project = _project(args)
     nickname = library_name(project)
     data = {}
-    with connect(schematic) as kicad:
+    with connect(schematic, libraries_only=True) as kicad:
         for title, getter in (
             ("symbols", kicad.get_library_symbols),
             ("footprints", kicad.get_library_footprints),
@@ -437,7 +437,8 @@ def _cmd_list(args):
 
 def _cmd_fp(args):
     schematic = resolve_schematic(args.file, required=False)
-    with connect(schematic if schematic is not None and schematic.exists() else None) as kicad:
+    project = schematic if schematic is not None and schematic.exists() else None
+    with connect(project, libraries_only=True) as kicad:
         data = library_footprint_data(kicad, args.lib_id)
     emit(args, data, library_footprint_lines)
 

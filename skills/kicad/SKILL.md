@@ -34,9 +34,10 @@ editor for `pcb`. Only the user can open those windows. When KiCad has the proje
 the editor a command needs, the command stops and says so instead of working behind KiCad's back.
 With the project open in no KiCad, the first command starts a background KiCad server (a few
 seconds; a `note:` says so) and later commands attach to it (about 0.2 s each). `--gui` on a
-command insists on the running KiCad, `--headless` on the background server. Either way every
-change is saved at once. The background server keeps its own copy of the design in memory, so run
-`cuprum stop` before anything else (git, say) changes the files.
+command insists on the running KiCad, `--headless` on the background server (refused for a
+document that KiCad has open). Either way every change is saved at once. The background server
+keeps its own copy of the design in memory, so run `cuprum stop` before anything else (git, say)
+changes the files.
 
 ## Schematic commands
 
