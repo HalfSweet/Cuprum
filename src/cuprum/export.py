@@ -181,7 +181,7 @@ def _plot_board(board: Path, output: Path, scratch: Path, layers: list[str], dpi
     _kicad_cli(
         "pcb", "export", "png", "--output", plots, "--layers", layers[0],
         "--common-layers", ",".join(layers[1:]), "--drawing-sheet", drawing_sheet,
-        "--bg-color", "--scale", scale, "--dpi", dpi, board,
+        "--use-theme-background", "--scale", scale, "--dpi", dpi, board,
     )  # fmt: skip
     (plotted,) = plots.glob("*.png")
     output.parent.mkdir(parents=True, exist_ok=True)

@@ -521,13 +521,12 @@ def _project(board) -> Project:
     try:
         project.get_net_classes()
     except ApiError:
-        # This KiCad build validates the project with its comparisons inverted: a request is
-        # rejected exactly when its name or its path equals the open project's. Until that is
-        # fixed, send a name and a path that identify the project without being equal to them.
+        # KiCad reports board.document.project.path without a trailing slash, while its
+        # project validator compares against the project directory with one.
         document = DocumentSpecifier()
         document.CopyFrom(board.document)
-        document.project.name += ".kicad_pro"
-        document.project.path = document.project.path.rstrip("/")
+        if document.project.path:
+            document.project.path = document.project.path.rstrip("/") + "/"
         project = Project(board.client, document)
     return project
 

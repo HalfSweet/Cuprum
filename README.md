@@ -15,7 +15,7 @@ The repository contains:
 
 ## Setup
 
-- KiCad 11. It is not released yet, so use a 10.99 nightly; `kicad-cli api-server` is required.
+- KiCad 11 (11.0 RC1 or later; `kicad-cli api-server` is required).
 - [uv](https://docs.astral.sh/uv/).
 
 ```bash
@@ -115,8 +115,8 @@ Each workaround is explained where it lives in the code; they are worth reportin
   on the file instead (`export.py`).
 - Zones are filled with the design rules as they were at the last DRC run, which on a new board
   means no clearances at all. Cuprum runs a DRC before every refill (`board.py`).
-- Project requests are validated with the comparisons inverted, so a request naming the open
-  project is rejected (`cli_pcb.py`).
+- `board.document.project.path` has no trailing slash, while KiCad's project validator compares
+  against the project directory with one, so a request built from it is rejected (`cli_pcb.py`).
 - kicad-python unpacks the items returned by `create_items` / `update_items` twice and raises
   (`session.py`).
 - The angle of a board text set through the API is reported back but not drawn, checked or
