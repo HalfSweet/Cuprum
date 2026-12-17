@@ -1180,7 +1180,7 @@ def _cmd_render(args):
         output,
         (xs[0], ys[0], xs[1], ys[1]),
         page=sheet.page_number,
-        page_file=schematic.parent / sheet.filename,
+        page_file=schematic.parent / sheet.filename if sheet.filename else schematic,
         dpi=args.dpi,
     )
     data = {"files": [str(output)], "area": area, "pixels_per_mil": number(scale, 6)}
